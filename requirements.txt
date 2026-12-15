@@ -1,0 +1,9 @@
+# 科研多步骤数据分析 Skill · Python 依赖
+# 说明：依赖细节见 references/usage.md；本地实测：Python 3.12.14 / numpy 2.3.5 / matplotlib 3.10.8 / scipy 1.16.3
+# 核心脚本（读取 CSV/TSV、清洗、描述统计、相关、报告）只用标准库。
+numpy>=1.23
+matplotlib>=3.6
+# 可选：独立组检验
+scipy>=1.9
+# 可选：只读 xlsx
+openpyxl>=3.1

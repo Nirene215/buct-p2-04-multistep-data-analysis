@@ -1,0 +1,13 @@
+{
+  "confirmed": true,
+  "findings": [
+    "按 task.md 的重复导出规则，保留 {{/quality/rows_out}} 条记录，其中 {{/summary/0/n}} 条有称量值。总体平均质量为 {{/summary/0/mean}} g（S1）。",
+    "样本中 {{/summary/1/group/batch}} 批均值为 {{/summary/1/mean}} g，{{/summary/2/group/batch}} 批为 {{/summary/2/mean}} g（S2、S3）。图中误差线表示样本标准差。"
+  ],
+  "values": {
+    "retained":{"$from":"/quality/rows_out"},
+    "mean_g":{"$from":"/summary/0/mean"},
+    "figure":{"$file":"figures/01_mean.png"},
+    "evidence":{"rows":{"$json":"lineage.json","pointer":"/S1/used"}, "changes":{"$file":"changes.csv"}}
+  }
+}

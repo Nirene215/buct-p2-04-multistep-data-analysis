@@ -1,0 +1,15 @@
+{
+  "case_id": "demo-mass",
+  "output_contract": {
+    "type": "object",
+    "required": ["case_id", "status", "retained", "mean_g", "figure", "evidence"],
+    "properties": {
+      "case_id": {"type": "string"},
+      "status": {"enum": ["complete", "partial", "failed"]},
+      "retained": {"type": "integer"},
+      "mean_g": {"type": "number"},
+      "figure": {"type": "string"},
+      "evidence": {"type": "object", "required": ["rows", "changes"]}
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "title": "示例 · 两批颗粒的称量记录",
+  "source": {"path": "mass.csv"},
+  "fields": {
+    "sample": {"type":"text", "role":"id", "evidence":"task.md §1"},
+    "batch": {"type":"text", "label":"Batch", "role":"group", "evidence":"task.md §1"},
+    "mass": {"source":"mass_mg","type":"number", "label":"Mass",
+             "source_unit":"mg", "unit":"g", "scale":0.001, "missing":["NA"], "evidence":"task.md §1–2"}
+  },
+  "clean": {"key":["sample"], "duplicates":"drop_exact"},
+  "analysis": {"measures":["mass"], "group_by":["batch"], "counts":["batch"]},
+  "charts": [{"type":"mean", "group":"batch", "y":"mass", "error":"sd", "title":"Particle mass by batch"}],
+  "limitations": ["仅描述有称量值的样品。缺失原因未知，不能从两批样品外推至全部产品。"]
+}
