@@ -18,8 +18,10 @@ import contract
 import report
 import sources as src
 import stats
+import planner
+import reviewing
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 
 def now():
@@ -60,12 +62,18 @@ def compare_files(out, check_result=True):
     return sorted(set(current) - set(expected["files"]))
 
 
-def publish(out, state, spec, review=None):
+def publish(out, state, spec, review=None, *, checkpoint=False):
     review = review or {}
+    if not checkpoint:
+        reviewing.evaluate(state, out, review, contract.required_files(spec))
+        if (out/"plan.json").exists():
+            report.render(state, out)
+            src.write_json(out / "audit.json", state)
     state["artifacts"] = {name: out.name + "/" + name for name in
                           ("plan.json","raw.csv","mapping.csv","clean.csv","quality.json","changes.csv",
                            "summary.csv","statistics.json","lineage.json","checks.csv","pair_checks.csv","crosscheck.json",
-                           "queries.json","report.md","audit.json")
+                           "queries.json","report.md","audit.json","joins.json","joined.csv","join_lineage.csv",
+                           "requirements.json","transforms.json","sql_checks.json","figure_checks.json")
                           if (out / name).is_file() or name in ("report.md","audit.json")}
     state["change_records"] = state["artifacts"].get("changes.csv")
     state["main_results"] = {"findings":state["findings"], "quality": state["quality"], "summary": state["summary"],
@@ -74,13 +82,25 @@ def publish(out, state, spec, review=None):
                                  for q in state["queries"]],
                              "figures": [{k: out.name + "/" + v if k in ("data","png","svg","geometry") else v
                                           for k, v in f.items()} for f in state["figures"]]}
-    result, issues, status = contract.assemble(state, spec, review, out)
-    state.update(status=status, issues=issues + review.get("unresolved", []), updated=now())
+    result, issues, status = contract.assemble(state, spec, review, out, checkpoint=checkpoint)
+    state.update(status=status, issues=list(dict.fromkeys(issues + review.get("unresolved", []) +
+                 state.get("exceptions",[]))), updated=now())
     # Long arrays already live in statistics.json and the flat audit fields.
     state.pop("main_results")
     src.write_json(out / "audit.json", state)
     src.write_json(out.parent / "result.json", result)
     report.render(state, out)
+    if not checkpoint:
+        problems = contract.refresh(out)
+        if problems:
+            state["errors"].extend(problems)
+            state["status"]="partial"
+            state["main_results"]=result.get("main_results",{})
+            result,_,_=contract.assemble(state,spec,review,out)
+            state.pop("main_results")
+            src.write_json(out.parent/"result.json",result)
+            src.write_json(out/"audit.json",state)
+            report.render(state,out)
     return result
 
 
@@ -94,7 +114,10 @@ def inspect_case(args):
     except Exception as e:
         data["case_error"] = f"{type(e).__name__}: {e}"
     src.write_json(args.work / "inventory.json", data)
+    draft, notes = planner.inspect(root,args.work,data)
+    args.draft = draft
     say({"inventory": str(args.work / "inventory.json"), "files": [r["path"] for r in data["files"]],
+         "draft":str(draft),"review":notes["review"],"unreadable":notes["unreadable"],
          "case_id": data.get("case_id"), "field_hints": data.get("field_hints"), "error": data.get("case_error")})
     return 1 if "case_error" in data else 0
 
@@ -114,11 +137,12 @@ def create_run(folder):
 def run(args):
     root = args.input
     out = create_run(args.output)
+    args.run=out.resolve()
     snap = out / "snapshot"
     snap.mkdir()
     state = dict(version=VERSION, case_id=None, run_dir=out.name, environment=info(), started=now(), status="partial",
                  sources=[], steps=[], steps_ok=0, errors=[], uncertainty=[], quality={}, queries=[], figures=[],
-                 summary=[], statistics={}, findings=[], issues=[])
+                 summary=[], statistics={}, findings=[], issues=[], exceptions=[])
     spec, plan = {}, {}
     tracked = set()
 
@@ -154,7 +178,7 @@ def run(args):
         step.update(errors=state["errors"][n:], warnings=state["uncertainty"][w:],
                     seconds=round(time.monotonic()-start, 4))
         state["steps"].append(step)
-        publish(out, state, spec)
+        publish(out, state, spec, checkpoint=True)
         return step["status"] != "failed"
 
     def setup():
@@ -167,11 +191,15 @@ def run(args):
         spec = case["output_contract"]
         src.write_json(out / "contract.json", spec)
         plan = src.read_json(args.plan)
-        allowed = set("title task evidence source fields clean queries crosscheck analysis charts limitations".split())
+        allowed = set("title task evidence source fields clean queries crosscheck analysis charts limitations joins decimals".split())
         if not isinstance(plan, dict) or set(plan) - allowed:
             raise ValueError(f"invalid plan keys, supported: {sorted(allowed)}")
         src.write_json(out / "plan.json", plan)
         state["title"] = plan.get("title")
+        if "decimals" in plan:
+            if type(plan["decimals"])!=int or not 0<=plan["decimals"]<=12:
+                raise ValueError("decimals must be an integer from 0 to 12")
+            state["decimals"]=plan["decimals"]
         for name in [plan.get("task","task.md"), *plan.get("evidence", [])]:
             try:
                 snapshot(name)
@@ -212,6 +240,7 @@ def run(args):
             src.write_json(out / "queries.json", state["queries"])
 
     raw = None
+    prepared = None
     records = None
 
     def ingest():
@@ -242,10 +271,18 @@ def run(args):
             state["uncertainty"].append("两来源记录的多重集合不符，未自动替换或拼接。请复核 crosscheck.json。")
         return result
 
+    def join():
+        nonlocal prepared
+        prepared=clean.prepare(raw,plan,out,read)
+        state["joins"]=prepared[2].get("joins",[])
+        return state["joins"]
+
     def process():
         nonlocal records
-        result = clean.run(raw[0], raw[1], plan, out)
+        data=prepared or raw
+        result = clean.run(data[0], data[1], plan, out)
         state.update(quality=result["quality"])
+        state["errors"].extend(result.get("errors",[]))
         state["uncertainty"].extend(result["warnings"])
         records = result["records"]
         return {"kept": len(records), "detail": "quality.json"}
@@ -262,7 +299,14 @@ def run(args):
         state["figures"] = result["figures"]
         state["uncertainty"].extend(result["warnings"])
         state["errors"].extend(result["errors"])
+        state["errors"].extend(reviewing.check_figures(out,state))
         return result["figures"]
+
+    def check():
+        checks=report.check_numbers(out,state)
+        checks["sqlite_and_lineage"]=reviewing.check_sql(out,state)
+        state["checks"]=checks
+        return checks
 
     if stage("prepare", ["case.json", args.plan.name], "read contract, freeze evidence", setup):
         for i, q in enumerate(plan.get("queries", []),1):
@@ -270,15 +314,19 @@ def run(args):
         if stage("import", plan.get("source"), "plan.source → raw.csv", ingest):
             if "crosscheck" in plan:
                 stage("reconcile", ["raw.csv","plan.crosscheck.source"], "multiset of mapped tuples", crosscheck)
-            if stage("clean", "raw.csv", "plan.fields + plan.clean", process):
+            ready=not plan.get("joins") or stage("join","raw.csv","plan.joins",join)
+            if ready and stage("clean", "joined.csv" if prepared else "raw.csv", "plan.fields + plan.clean", process):
                 if stage("statistics", "clean.csv", "plan.analysis", analyze):
-                    stage("check", ["clean.csv","lineage.json","changes.csv"], "recompute + row conservation",
-                          lambda: report.check_numbers(out, state))
+                    stage("check", ["clean.csv","lineage.json","changes.csv"], "recompute + SQLite + row conservation",check)
                 if plan.get("charts"):
                     stage("figures", ["clean.csv","statistics.json"], "plan.charts", draw)
+    state["findings"]=reviewing.findings(state)
+    publish(out,state,spec)
     src.write_json(out / "initial.json", state)
+    src.write_json(args.work/"requirements.json",state["requirements"])
+    src.write_json(args.work/"latest.json",{"run":str(args.run),"status":state["status"]})
     seal(out)
-    say(dict(run=str(out), status=state["status"], errors=state["errors"], review=state["issues"],
+    say(dict(run=str(out), status=state["status"], errors=state["errors"], review=state["issues"][:12],
              warnings=state["uncertainty"], report=str(out / "report.md")))
     return 1 if state["errors"] else 0
 
@@ -289,12 +337,12 @@ def finish(args):
     state = src.read_json(out / "initial.json")
     spec = src.read_json(out / "contract.json")
     review = src.read_json(args.review)
-    if not isinstance(review, dict) or set(review) - set("confirmed findings uncertainty unresolved values status_map".split()):
+    if not isinstance(review, dict) or set(review) - set("confirmed findings uncertainty unresolved values status_map files checks".split()):
         raise ValueError("unexpected review keys")
     for k in ("findings","uncertainty","unresolved"):
         if not isinstance(review.get(k, []), list) or not all(isinstance(x,str) for x in review.get(k, [])):
             raise ValueError(f"{k} must be a list of strings")
-    state["findings"] = contract.bind(review.get("findings", []), state, out)
+    state["findings"] = contract.bind(review.get("findings") or state["findings"], state, out)
     state["uncertainty"].extend(contract.bind(review.get("uncertainty", []), state, out))
     state["steps"].append({"stage":"review", "input":"initial.json", "rule":"review.json", "started":now(),
                            "additional_files":additions, "result":["report.md","../result.json"]})
@@ -302,6 +350,12 @@ def finish(args):
     publish(out, state, spec, review)
     state["steps"][-1]["status"] = state["status"]
     src.write_json(out / "audit.json", state)
+    more=contract.refresh(out)
+    if more and state["status"]=="complete":
+        raise ValueError(more)
+    if getattr(args, "work", None):
+        src.write_json(args.work/"requirements.json",state["requirements"])
+        src.write_json(args.work/"latest.json",{"run":str(out),"status":state["status"]})
     seal(out)
     say({"result":str(out.parent / "result.json"), "status":state["status"], "issues":state["issues"],
          "errors":state["errors"]})
@@ -316,43 +370,66 @@ def verify(args):
     state = src.read_json(out / "audit.json")
     result = src.read_json(out.parent / "result.json")
     spec = src.read_json(out / "contract.json")
-    if result["case_id"] != state["case_id"] or contract.fields_of(spec).keys() - result.keys():
+    if result["case_id"] != state["case_id"]:
         raise ValueError("case_id or contract mismatch")
+    issues=contract.preflight(result,spec,out)
     if state["status"] == "complete":
         original = src.read_json(out / "snapshot" / "case.json")
         if original["case_id"] != result["case_id"] or original["output_contract"] != spec:
             raise ValueError("frozen input does not match the delivered contract")
-        issues = [msg for key, rule in contract.fields_of(spec).items()
-                  for msg in contract.validate(result[key], rule, key)]
         if issues:
             raise ValueError("final field checks failed: " + ", ".join(issues))
     for fig in state["figures"]:
-        if (out / fig["png"]).read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+        if fig.get("png") and (out / fig["png"]).read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
             raise ValueError("invalid PNG file")
         for name in ("svg","data","geometry"):
             src.inside(out, fig[name])
     say({"manifest":"ok", "case_id":state["case_id"], "status":state["status"],
-         "issues": state["issues"], "errors":state["errors"]})
+         "issues": list(dict.fromkeys(state["issues"]+issues))[:16], "errors":state["errors"]})
     return int(state["status"] != "complete")
+
+
+def auto(args):
+    inspect_case(args)
+    args.plan=args.plan or args.draft
+    run(args)
+    if args.review and (args.run/"contract.json").exists():
+        finish(args)
+    if not (args.run/"contract.json").exists():
+        return 1
+    return verify(args)
+
+
+def extension(args):
+    dest=args.run/"extra"/"analysis.py"
+    if not (args.run/"clean.csv").is_file():
+        raise ValueError("run must contain clean.csv")
+    dest.parent.mkdir(exist_ok=True)
+    with dest.open("x",encoding="utf-8") as stream:
+        stream.write(reviewing.TEMPLATE)
+    say({"template":str(dest),"status":"not_executed"})
+    return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("inspect","run","finish","verify"):
+    for name in ("inspect","run","finish","verify","auto","extension"):
         p = commands.add_parser(name)
-        if name in ("inspect","run"):
+        if name in ("inspect","run","auto"):
             p.add_argument("--input", type=Path, default=Path("/input"))
             p.add_argument("--work", type=Path, default=Path("/app/work"))
-        if name == "run":
+        if name in ("run","auto"):
             p.add_argument("--output", type=Path, default=Path("/app/output"))
-            p.add_argument("--plan", type=Path, required=True)
-        if name in ("finish","verify"):
+            p.add_argument("--plan", type=Path, required=name=="run")
+        if name in ("finish","verify","extension"):
             p.add_argument("--run", type=Path, required=True)
+        if name in ("finish","auto"):
+            p.add_argument("--review", type=Path, required=name=="finish")
         if name == "finish":
-            p.add_argument("--review", type=Path, required=True)
+            p.add_argument("--work",type=Path)
     args = parser.parse_args()
-    if hasattr(args,"work"):
+    if hasattr(args,"input"):
         args.input = args.input.resolve()
         args.work = args.work.resolve()
         if any(d.resolve().is_relative_to(args.input) for d in (args.work, getattr(args,"output",args.work))):
@@ -361,7 +438,8 @@ def main():
         os.environ.setdefault("MPLCONFIGDIR", str(args.work / "mpl-cache"))
     if hasattr(args,"run"):
         args.run = args.run.resolve()
-    return {"inspect":inspect_case, "run":run, "finish":finish, "verify":verify}[args.command](args)
+    return {"inspect":inspect_case,"auto":auto,"run":run,"finish":finish,"verify":verify,
+            "extension":extension}[args.command](args)
 
 
 if __name__ == "__main__":

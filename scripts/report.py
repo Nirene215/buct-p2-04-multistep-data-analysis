@@ -51,15 +51,19 @@ def check_numbers(out, state):
     lineage = read_json(out / "lineage.json")
     rows, failures = [], []
 
-    def same_group(text, level):
-        if level is None:
-            return text == ""
-        if isinstance(level, (int, float)):
-            return text != "" and float(text) == level
-        return text == level
-
+    # Build a single index per grouping to avoid a complete rescan for every group.
+    group_index = {}
+    numeric = set()
+    for item in state["summary"]:
+        numeric.update(k for k,v in item["group"].items() if isinstance(v,(float,int)))
     for s in state["summary"]:
-        members = [r for r in table if all(same_group(r[k], v) for k, v in s["group"].items())]
+        fields=tuple(s["group"])
+        if fields and fields not in group_index:
+            index=group_index[fields]={}
+            for record in table:
+                key=tuple(None if record[k]=="" else float(record[k]) if k in numeric else record[k] for k in fields)
+                index.setdefault(key,[]).append(record)
+        members=group_index[fields].get(tuple(s["group"].values()),[]) if fields else table
         valid = [r for r in members if r[s["field"]] != ""]
         missing = [int(r["_row"]) for r in members if r[s["field"]] == ""]
         x = sorted(float(r[s["field"]]) for r in valid)
@@ -117,6 +121,11 @@ def render(state, out):
         if (out / "mapping.csv").exists():
             lines += ["字段解释、单位、证据位置与变换见 [字段表](mapping.csv) 和 [方案](plan.json)。"]
         lines += [""]
+    if s.get("joins"):
+        lines += ["## 关联覆盖情况", "", "按 [逐行关联记录](join_lineage.csv) 回查右表序号与排除步骤。"]
+        keys = ("id","how","before","matched","match_rate","dropped","rows")
+        table(lines, ["关联","方式","关联前","匹配","匹配率","剔除","关联后"],
+              [[item[k] for k in keys] for item in s["joins"]])
     if s.get("quality"):
         q = s["quality"]
         lines += ["## 记录取舍", "",
@@ -124,8 +133,13 @@ def render(state, out):
                   f"整行相同的额外记录 {q['duplicate_rows']} 行，同键异值 {q['key_conflicts']} 组。"
                   f"数值解析失败 {q['malformed']} 格。重复计数与剔除计数可能重叠。",
                   "", "缺失按单元格计。无效包括解析失败与取值违规。IQR 标记只作复核，横线表示未计算或不适用。"]
-        table(lines, ["字段", "原缺失", "无效", "最终缺失", "IQR 标记"],
-              [[k, v, q["invalid"][k], q["missing_after"][k], q["outliers"].get(k)] for k,v in q["missing"].items()])
+        table(lines, ["字段", "初始缺失", "初始分母", "无效", "填补", "最终缺失", "最终缺失率", "IQR 标记"],
+              [[k, v, q["missing_denominator"][k],q["invalid"][k],q["imputed"].get(k,0),
+                q["missing_after"][k], q["missing_rate_after"][k], q["outliers"].get(k)] for k,v in q["missing"].items()])
+        lines += ["初始分母按字段形成时点计算，最终缺失率的分母为保留行数。"
+                  "默认 IQR 标记单独列示，指定规则及插补来源见 [变换记录](transforms.json)。"]
+        table(lines,["阶段","处理前","剔除","保留","阶段保留率"],
+              [[s[k] for k in ("stage","before","dropped","rows","retention_rate")] for s in q["attrition"]])
         lines += ["[逐项变更](changes.csv) · [各阶段分布与阈值](quality.json) · [分析表](clean.csv)", ""]
     if s.get("crosscheck"):
         c = s["crosscheck"]
@@ -137,17 +151,20 @@ def render(state, out):
         table(lines, ["编号", "问题", "状态", "结果行", "定位或错误"],
               [[r["id"],r.get("purpose"),r["status"],r.get("rows"),r.get("file",r.get("error"))] for r in s["queries"]])
     if s["summary"]:
-        lines += ["## 描述统计", "", "按指标排除缺失，SD 为样本标准差。显示至多六位有效数字，复算请用未预先舍入的[统计结果](statistics.json)。"]
+        def display(n):
+            return format(n,"."+str(s["decimals"])+"f") if "decimals" in s and n is not None else n
+        precision = f"表内测量值显示 {s['decimals']} 位小数" if "decimals" in s else "显示至多六位有效数字"
+        lines += ["## 描述统计", "", "按指标排除缺失，SD 为样本标准差。"+precision+"，复算请用未预先舍入的[统计结果](statistics.json)。"]
         table(lines, ["编号","组别","指标","单位","有效 n","缺失","均值","SD","中位数","最小","最大"],
-              [[r["id"], r["group"] or "总体", r["field"], r["unit"], r["n"], r["missing"], r["mean"],
-                r["sd"], r["median"], r["min"], r["max"]] for r in s["summary"][:48]])
+              [[r["id"], r["group"] or "总体", r["field"], r["unit"], r["n"], r["missing"], display(r["mean"]),
+                *[display(r[k]) for k in ("sd","median","min","max")]] for r in s["summary"][:48]])
         if len(s["summary"]) > 48:
             lines += ["仅展示前 48 项，完整数据见 [summary.csv](summary.csv)。", ""]
     panels = [
         ("counts","类别频数", "id field level n total proportion"),
-        ("correlations","完整数据对的相关性", "id method x y n excluded r reason"),
+        ("correlations","完整数据对的相关性", "id method x y n excluded r ci p p_holm reason"),
         ("regressions","样本内线性拟合", "id y x n intercept coefficients r2 rmse reason"),
-        ("tests","独立组比较", "id method group levels field n statistic p p_holm mean_difference ci eta2 reason")]
+        ("tests","独立组比较", "id method group levels field n statistic df p p_holm effect_name effect ci_for ci reason")]
     for key, title, names in panels:
         data = s["statistics"].get(key, [])
         if data:
@@ -157,13 +174,22 @@ def render(state, out):
         lines += ["详细方法与可用诊断见 [statistics.json](statistics.json)。按编号查 [lineage.json](lineage.json) 的原始行号，"
                   "再以 `_row` 回查 [raw.csv](raw.csv)。分组内的排除数限于本组。", ""]
     for fig in s["figures"]:
-        lines += [f"![{cell(fig.get('type', 'figure'))}]({fig['png']})", "",
+        lines += [f"![{cell(fig.get('type', 'figure'))}]({fig.get('png') or fig['svg']})", "",
                   f"{cell(fig['caption'])} [图源数据]({fig['data']}) · [绘图统计]({fig['geometry']}) · [SVG]({fig['svg']})", ""]
     lines += ["## 局限与未决事项", ""]
     issues = list(dict.fromkeys(s["errors"] + s["uncertainty"] + s.get("issues", [])))
     lines += ["- " + cell(msg) for msg in issues] or ["本次检查未报告额外问题。"]
-    lines += ["", "## 复核", "", "各步耗时、状态、版本与来源见 [运行记录](audit.json)。"
-              "根据 [运行方案](plan.json) 使用本次保存的 scripts/ 与 snapshot/ 重跑。"]
+    lines += ["", "## 复核", "", "各步耗时、状态、版本与来源见 [运行记录](audit.json)。"]
+    if (out/"plan.json").exists():
+        lines += ["根据 [运行方案](plan.json) 使用本次保存的 scripts/ 与 snapshot/ 重跑。"]
+    if (out/"requirements.json").exists():
+        items=s.get("requirements",[])
+        lines += [f"[任务清单](requirements.json) 共 {len(items)} 项，"
+                  f"{sum(it['status']=='reviewed' for it in items)} 项已经复核。"]
+    if (out/"sql_checks.json").exists():
+        lines += ["[SQLite 对照及行号核对](sql_checks.json)从导出的数据重新计算总体统计。"]
+    if (out/"figure_checks.json").exists():
+        lines += ["[图源复核](figure_checks.json)记录图形纳入数和数据行一致性。"]
     if (out / "checks.csv").exists():
         lines += ["[汇总复算](checks.csv)逐项核对样本数、缺失、均值、标准差、中位数、极值和行号。"]
     if (out / "pair_checks.csv").exists():

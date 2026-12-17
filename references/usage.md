@@ -1,18 +1,28 @@
-# 运行接口与复核指南 · 1.0.0
+# 运行接口与复核指南 · 2.0.0
 
-支持能放入内存的单一观测表，可用 SQL 选取多表、核对同源快照。命令均从包含 `SKILL.md` 的目录演示，解释器命令可换成本机 Python 路径。安装时把此目录内容一起放在 Skill 根路径，Harbor 自动安装至 `/skills/weekly-skill`。本地也可直接运行，不需要注册服务。
+支持能放入内存的观测主表和多张关联表，可用 SQL 选取数据、核对同源快照。命令均从包含 `SKILL.md` 的目录演示，解释器命令可换成本机 Python 路径。安装时把此目录内容一起放在 Skill 根路径，Harbor 自动安装至 `/skills/weekly-skill`。本地也可直接运行，不需要注册服务。
 
 ## 环境
 
-核心由随包的 Python 源文件及标准库组成。使用 Python 3.10+ 且可导入 `sqlite3`。读取平面表、只读查询、清洗、描述统计、相关和报告不需外部包。以下依赖来自 PyPI，在允许安装的本地虚拟环境中按需选择。Harbor 先查看预装资源，不假定有网络或安装权限。
+核心由随包的 Python 源文件及标准库组成。使用 Python 3.9+ 且可导入 `sqlite3`。读取平面表、只读查询、清洗、描述统计、相关和报告不需外部包。以下依赖来自 PyPI，在允许安装的本地虚拟环境中按需选择。Harbor 先查看预装资源，不假定有网络或安装权限。
 
 ```sh
 python3 -m pip install "numpy>=1.23" "matplotlib>=3.6"  # 作图，OLS 只用 NumPy
-python3 -m pip install "scipy>=1.9"                   # 独立组检验
+python3 -m pip install "scipy>=1.10"                   # 独立组检验
 python3 -m pip install "openpyxl>=3.1"                # 只读 xlsx
 ```
 
 本地验证版本为 Python 3.12.14、NumPy 2.3.5、Matplotlib 3.10.8、SciPy 1.16.3。每轮 `audit.json.environment` 记录实际版本。缺少可选组件时保留已完成的独立步骤。维护时先运行下面的例子，再用变更后的边界输入验证行号、缺失、分母和契约，更新脚本版本与对应参考文件。
+
+## 自动初稿与任务清单
+
+`python3 -B scripts/flow.py auto --input input --work work --output output` 将检查、初稿、计算、契约映射和预检串成一步。指定 `--plan work/plan.json` 采用修订方案，指定 `--review work/review.json` 追加复核与最终预检。未复核或任何必交项缺失时返回 1，所有可用文件照常保存。`work/latest.json` 记录本轮目录。先跑 `inspect` 则只检查输入并写初稿。
+
+- `inventory.json` 记录实际路径、哈希、短预览、库表结构与可用软件。`suggestions.json` 列出候选、解析失败、需核对的选择以及报告重点。初稿优先考虑明确指定的输入、任务提及的表与常见数据文件名。多表、多个工作表或多个版本出现时逐项复查，未按文件名自动关联。
+- 优先读取 `case.json` 的 `data_dictionary`、`fields`、`columns` 或独立 dictionary、codebook、字典等文件。JSON 可用字段名到规则的映射，CSV 字典可用 name、type、unit、role 列。文本字典取字段所在行作定位提示。数据类型抽查前 5000 条，编号和分组默认按类别。未知缺失码、单位、无表头列序和全数字类别须按原材料复核。多字段单位或口径不同时用逐列规则。
+- 若任务要求检验或建模，先检查设计依据再填 `analysis`。脚本不会因发现多个组就擅自做独立样本检验。自动图型只给初稿，需核对题定坐标、分类顺序和误差含义。`decimals` 取 0 到 12，控制自动主要发现中的测量均值与报告描述统计表的小数位。机器可读统计值不预先舍入。
+- `requirements.json` 按原文行号与语句建立 D 编号，标出文件、精度、语言、模板、页序、单位、图形和统计等线索。特殊内容手工核实。`review.checks` 可写 `{"D3":"原表第 2 列为秒，见 mapping.csv 与图 1 横轴"}`。填写后该项由复核者负责，必须引用实际证据。`confirmed` 表示已按原文逐项核实。自动文件检查和部分图型、方法检查之外的自然语言约束依赖复核者，未达成项要写入 `unresolved`。每轮清单入审计，单独 finish 加 `--work work` 可同步工作区清单。
+- 工作目录已有 `plan.json` 或 `review.json` 时，初稿使用对应的 `.draft.json` 名称。每案使用独立的工作和输出目录。`extension --run 本轮目录` 创建 `extra/analysis.py` 模板，必须按实际设计实现 compute 后执行，再将计算结果用 `$json` 引入复核。模板本身不生成数值。
 
 ## 最小示例（自建合成数据，非正式案例）
 
@@ -51,8 +61,8 @@ python3 -B scripts/flow.py verify --run demo-output/run-001
 |`title`、`task`、`evidence`|报告标题、任务文件相对路径、其他证据文件路径数组。把实际字典、来源说明等放入 evidence。|
 |`source`|主表对象，含 `path` 及下表的读取参数。导入前先保存实际源文件快照。|
 |`queries`、`crosscheck`|可选的独立查询数组、同源对照对象。见下例。|
-|`fields`、`clean`|字段映射与处理顺序见 [clean.md](clean.md)。|
-|`analysis`、`charts`|见 [stats.md](stats.md) 与 [charts.md](charts.md)。缺省分析只汇总显式数值列。未设置 charts 不会凭空选图。|
+|`joins`、`fields`、`clean`|关联、派生、字段映射与处理顺序见 [clean.md](clean.md)。|
+|`analysis`、`charts`、`decimals`|见 [stats.md](stats.md) 与 [charts.md](charts.md)。缺省分析只汇总显式数值列。未设置 charts 不会凭空选图。|
 |`limitations`|已知限制的字符串数组，给出依据及影响范围。|
 
 |输入|source 参数与定位|
@@ -90,9 +100,11 @@ python3 -B scripts/flow.py verify --run demo-output/run-001
 
 `run` 将本轮文件放入输出区的新 `run-NNN/`，在根部持续更新 `result.json`。前者包含 `snapshot/`、`scripts/`、`plan.json`、`contract.json`、实际表格及图、`audit.json`、`report.md`。`initial.json` 为复核前的固定记录。逐步状态保留输入、规则、结果、耗时、警告和错误。`checks.csv` 用重新读取的清洗表复算描述统计和归属行，数值比较相对容差 1e-9、绝对容差 1e-12。主问题涉及的其他估计量仍须独立验证。
 
-`finish` 读取工作区的复核 JSON，重生成报告和根结果。复核对象支持以下键。
+`sql_checks.json` 保留总体有效数、缺失、均值、极值的 SQLite 独立计算和行归属核对。`figure_checks.json` 核对图源的原始行号、记录取值与实际纳入数。自动推断、文件映射及更复杂契约见 [契约说明](contract.md)。
 
-- `confirmed` 为布尔值。未确认或有未决要求时保留部分完成状态。`findings`、`uncertainty`、`unresolved` 各为字符串数组，依次说明主发现、解释边界、阻断完整交付的事项。正文可用 `{{/summary/0/mean}}` 等标量位置，显示六位有效数字。先按 `field`、`group` 和 `id` 核对位置，数据变更后重新核对。
+`finish` 读取工作区的复核 JSON，重生成报告和根结果。复核对象支持以下键。除前文的 `checks`，可用 `files` 映射指定文件路径，见契约说明。
+
+- `confirmed` 为布尔值。未确认或有未决要求时保留部分完成状态。`findings`、`uncertainty`、`unresolved` 各为字符串数组，依次说明主发现、解释边界、阻断完整交付的事项。正文可用 `{{/summary/0/mean}}` 等标量位置，默认显示六位有效数字。先按 `field`、`group` 和 `id` 核对位置，数据变更后重新核对。
 - `values` 是原契约字段到实际结果的映射，支持嵌套对象和数组。`{"$from":"/quality/rows_out"}` 保持运行记录中的数值类型。`{"$file":"figures/01_mean.svg"}` 检查本轮文件存在，返回相对于输出区的路径。`{"$json":"queries/Q1.json","pointer":"/rows/0/1"}` 从本轮文件取值。JSON Pointer 数组下标从 0 开始，键中的斜线转为 `~1`，波浪号转为 `~0`。只能取已存在、有证据的内容。
 - `{"$column":"sample","used_by":"R1"}` 按指定统计编号的实际使用行提取清洗表中的一列，返回文本数组，保留顺序、前导零和重复观测，空值为 null。适用于返回样本编号。做相关时查 `pair_checks.csv`，其中记录配对行号核查是否通过、独立复算的系数与排除数。仅能验证行号时标为 membership_only。
 - `case_id` 固定沿用原值。内部状态 `complete`、`partial`、`failed` 仅在契约要求不同命名时用 `status_map` 做等义映射。不要用映射隐藏问题。默认另有 `sources`、`main_results`、`change_records`、`uncertainty`、`artifacts`、`audit`、`issues`。契约禁止额外属性时，证据另存同轮审计文件。必要时可在 values 中按要求指定这些字段的形状。
