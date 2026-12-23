@@ -88,9 +88,6 @@ def schema(path):
                     {"name": col[1], "type": col[2], "not_null": bool(col[3]), "pk": col[5]}
                     for col in con.execute(f"PRAGMA table_info({table})")
                 ]
-                desc["foreign_keys"] = [
-                    dict(id=i, seq=j, table=other, source=left, target=right)
-                    for i,j,other,left,right,*_ in con.execute(f"PRAGMA foreign_key_list({table})")]
                 desc["count"] = con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
             except sqlite3.Error as e:
                 desc["error"] = str(e)

@@ -20,9 +20,8 @@ import sources as src
 import stats
 import planner
 import reviewing
-import proof
 
-VERSION = "3.0.0"
+VERSION = "2.0.0"
 
 
 def now():
@@ -67,13 +66,6 @@ def publish(out, state, spec, review=None, *, checkpoint=False):
     review = review or {}
     if not checkpoint:
         reviewing.evaluate(state, out, review, contract.required_files(spec))
-        try:
-            proof.audit(out,state,review)
-        except Exception as exc:
-            msg=f"report check [{type(exc).__name__}] {exc}"
-            state["errors"].append(msg)
-            state["exceptions"].append(msg)
-            src.write_json(out/"report_checks.json",{"passed":False,"error":msg})
         if (out/"plan.json").exists():
             report.render(state, out)
             src.write_json(out / "audit.json", state)
@@ -81,8 +73,7 @@ def publish(out, state, spec, review=None, *, checkpoint=False):
                           ("plan.json","raw.csv","mapping.csv","clean.csv","quality.json","changes.csv",
                            "summary.csv","statistics.json","lineage.json","checks.csv","pair_checks.csv","crosscheck.json",
                            "queries.json","report.md","audit.json","joins.json","joined.csv","join_lineage.csv",
-                           "requirements.json","transforms.json","sql_checks.json","figure_checks.json",
-                           "chart_reasons.json","report_checks.json")
+                           "requirements.json","transforms.json","sql_checks.json","figure_checks.json")
                           if (out / name).is_file() or name in ("report.md","audit.json")}
     state["change_records"] = state["artifacts"].get("changes.csv")
     state["main_results"] = {"findings":state["findings"], "quality": state["quality"], "summary": state["summary"],
@@ -125,7 +116,6 @@ def inspect_case(args):
     src.write_json(args.work / "inventory.json", data)
     draft, notes = planner.inspect(root,args.work,data)
     args.draft = draft
-    args.draft_errors = notes.get("exceptions",[])
     say({"inventory": str(args.work / "inventory.json"), "files": [r["path"] for r in data["files"]],
          "draft":str(draft),"review":notes["review"],"unreadable":notes["unreadable"],
          "case_id": data.get("case_id"), "field_hints": data.get("field_hints"), "error": data.get("case_error")})
@@ -206,10 +196,6 @@ def run(args):
             raise ValueError(f"invalid plan keys, supported: {sorted(allowed)}")
         src.write_json(out / "plan.json", plan)
         state["title"] = plan.get("title")
-        if args.plan==getattr(args,"draft",None):
-            state["errors"].extend(getattr(args,"draft_errors",[]))
-        if not plan.get("source") or not isinstance(plan["source"],dict) or not plan["source"].get("path"):
-            state["errors"].append("找不到可用主表，请按字典核对文件、列名和编码。")
         if "decimals" in plan:
             if type(plan["decimals"])!=int or not 0<=plan["decimals"]<=12:
                 raise ValueError("decimals must be an integer from 0 to 12")
@@ -259,8 +245,6 @@ def run(args):
 
     def ingest():
         nonlocal raw
-        if not (plan.get("source") or {}).get("path"):
-            raise FileNotFoundError("未找到主数据表")
         loaded = read(plan["source"])
         headers, rows, meta = loaded
         raw_headers = list(headers)
@@ -304,27 +288,15 @@ def run(args):
         return {"kept": len(records), "detail": "quality.json"}
 
     def analyze():
-        # Do not use a pending design as evidence. Preserve the descriptive estimators.
-        import copy
-        import planning
-        requested=copy.deepcopy(plan)
-        cfg=requested.get("analysis",{})
-        for target,key in [(cfg,"correlation_assumptions")]+[
-                (r,"assumptions") for name in ("regressions","tests") for r in cfg.get(name,[])]:
-            if key in target and not planning.basis_ok(target[key]):
-                target.pop(key)
-                state["errors"].append("推断设计依据仍待核实 "+key)
-        result = stats.run(records, requested, out)
+        result = stats.run(records, plan, out)
         state.update(summary=result["summary"], statistics=result["results"])
         state["uncertainty"].extend(result["warnings"])
         state["errors"].extend(result["errors"])
         return {"summary_n": len(result["summary"]), "detail": "statistics.json"}
 
     def draw():
-        result = charts.run(records, state["summary"], plan, out, statistics=state["statistics"])
+        result = charts.run(records, state["summary"], plan, out)
         state["figures"] = result["figures"]
-        state["chart_reasons"]=reviewing.reasons(state["figures"])
-        src.write_json(out/"chart_reasons.json",state["chart_reasons"])
         state["uncertainty"].extend(result["warnings"])
         state["errors"].extend(result["errors"])
         state["errors"].extend(reviewing.check_figures(out,state))
@@ -364,25 +336,14 @@ def finish(args):
     additions = compare_files(out)
     state = src.read_json(out / "initial.json")
     spec = src.read_json(out / "contract.json")
-    try:
-        review = src.read_json(args.review)
-        allowed="confirmed findings uncertainty unresolved values status_map files checks pending".split()
-        if not isinstance(review,dict) or set(review)-set(allowed):
-            raise ValueError("unexpected review keys")
-        for k in ("findings","uncertainty","unresolved"):
-            if not isinstance(review.get(k, []), list) or not all(isinstance(x,str) for x in review.get(k, [])):
-                raise ValueError(f"{k} must be a list of strings")
-        for k in ("checks","values","status_map","files"):
-            if not isinstance(review.get(k,{}),dict):
-                raise ValueError(f"{k} must be an object")
-        proof.validate_prose(review.get("findings",[]))
-        findings = contract.bind(review.get("findings") or state["findings"], state, out)
-        notes = contract.bind(review.get("uncertainty", []), state, out)
-        state["findings"] = findings
-        state["uncertainty"].extend(notes)
-    except Exception as exc:
-        state["errors"].append(f"review [{type(exc).__name__}] {exc}")
-        review = {"confirmed":False,"unresolved":["复核文件或数据指针无效，请修正后重做 finish。"]}
+    review = src.read_json(args.review)
+    if not isinstance(review, dict) or set(review) - set("confirmed findings uncertainty unresolved values status_map files checks".split()):
+        raise ValueError("unexpected review keys")
+    for k in ("findings","uncertainty","unresolved"):
+        if not isinstance(review.get(k, []), list) or not all(isinstance(x,str) for x in review.get(k, [])):
+            raise ValueError(f"{k} must be a list of strings")
+    state["findings"] = contract.bind(review.get("findings") or state["findings"], state, out)
+    state["uncertainty"].extend(contract.bind(review.get("uncertainty", []), state, out))
     state["steps"].append({"stage":"review", "input":"initial.json", "rule":"review.json", "started":now(),
                            "additional_files":additions, "result":["report.md","../result.json"]})
     src.write_json(out / "review.json", review)
@@ -413,10 +374,6 @@ def verify(args):
         raise ValueError("case_id or contract mismatch")
     issues=contract.preflight(result,spec,out)
     if state["status"] == "complete":
-        if report.content(state,out)!=(out/"report.md").read_text(encoding="utf8"):
-            raise ValueError("report differs from the saved audit and result tables")
-        if not src.read_json(out/"report_checks.json")["passed"]:
-            raise ValueError("report source checks failed")
         original = src.read_json(out / "snapshot" / "case.json")
         if original["case_id"] != result["case_id"] or original["output_contract"] != spec:
             raise ValueError("frozen input does not match the delivered contract")

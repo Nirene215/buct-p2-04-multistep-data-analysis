@@ -311,7 +311,7 @@ def _one(records, summary, fields, spec, out, index):
     return {**paths, "type": kind, "n": n, "excluded": excluded, "caption": caption}, bool(key), geometry
 
 
-def run(records, summary, plan, out, *, statistics=None):
+def run(records, summary, plan, out):
     result = {"figures": [], "warnings": [], "errors": []}
     specs = plan.get("charts", [])
     if not isinstance(specs, list):
@@ -320,15 +320,7 @@ def run(records, summary, plan, out, *, statistics=None):
     for i, spec in enumerate(specs, 1):
         try:
             (out / "figures").mkdir(parents=True, exist_ok=True)
-            if spec["type"] in {"grouped_bar","paired_slope","heatmap","scatter_fit","forest"}:
-                import scientific_plots
-                fig, short, geometry = scientific_plots.draw(
-                    records, summary, plan.get("fields", {}), spec, out, i,
-                    statistics or {}, _display)
-                result["errors"].extend(f"图 {i} {e}" for e in geometry.get("issues", []))
-                result["warnings"].extend(f"图 {i} {e}" for e in geometry.get("notes", []))
-            else:
-                fig, short, geometry = _one(records, summary, plan.get("fields", {}), spec, out, i)
+            fig, short, geometry = _one(records, summary, plan.get("fields", {}), spec, out, i)
             result["figures"].append(fig)
             if geometry.get("fallback"):
                 result["errors"].append(f"图 {i} {geometry['fallback']}")

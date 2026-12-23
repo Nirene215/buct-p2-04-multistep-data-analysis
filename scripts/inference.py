@@ -4,26 +4,13 @@ import statistics as st
 from collections import Counter
 
 
-def holm(items, alpha, default="tests"):
-    """Retain the Holm interface. Also compute BH within each planned family."""
-    families = {}
-    for t in items:
-        families.setdefault(t.setdefault("family", default), []).append(t)
-    for planned in families.values():
-        size = len(planned)
-        for t in planned:
-            t["family_size"] = size
-        # Unavailable hypotheses count in m as if p=1 but receive no adjusted p.
-        valid = sorted((t for t in planned if t.get("p") is not None), key=lambda t: t["p"])
-        adjusted = 0.0
-        for i,t in enumerate(valid):
-            adjusted = min(1.0, max(adjusted, (size-i)*t["p"]))
-            t.update(p_holm=adjusted, reject_holm=adjusted <= alpha)
-        adjusted = 1.0
-        for i in range(len(valid)-1,-1,-1):
-            t = valid[i]
-            adjusted = min(adjusted, size*t["p"]/(i+1))
-            t.update(p_bh=adjusted, reject_bh=adjusted <= alpha)
+def holm(items, alpha):
+    """Keep unsuccessful comparisons in the prespecified family size."""
+    adjusted = 0.0
+    completed = sorted((t for t in items if t.get("p") is not None), key=lambda t: t["p"])
+    for i, t in enumerate(completed):
+        adjusted = min(1.0, max(adjusted, (len(items)-i)*t["p"]))
+        t.update(family_size=len(items), p_holm=adjusted, reject_holm=adjusted <= alpha)
 
 
 def _interval(values, target, alpha, mode):
@@ -41,7 +28,7 @@ def bootstrap(samples, method, target, alpha):
     import numpy as np
     from scipy.stats import rankdata
     rng = np.random.default_rng(42)
-    paired = method in ("spearman","wilcoxon")
+    paired = method == "spearman"
     n = sum(map(len, samples))
     if n > 50000:
         raise ValueError("自助区间超过内置计算规模，请用专项代码指定抽样预算")
@@ -52,14 +39,7 @@ def bootstrap(samples, method, target, alpha):
     batch = max(1, 250000 // n)
     for start in range(0, draws, batch):
         b = min(batch, draws-start)
-        if method=="wilcoxon":
-            d = rng.choice(arrays[0], (b,sizes[0]))
-            ranks = rankdata(abs(d),axis=1) - (d==0).sum(axis=1)[:,None]
-            ranks[d==0] = 0
-            den = ranks.sum(axis=1)
-            num = (ranks*np.sign(d)).sum(axis=1)
-            values = np.divide(num,den,out=np.full(b,np.nan),where=den>0)
-        elif paired:
+        if paired:
             idx = rng.integers(0, sizes[0], (b, sizes[0]))
             x, y = (rankdata(a[idx], axis=1) for a in arrays)
             x, y = x-x.mean(axis=1)[:, None], y-y.mean(axis=1)[:, None]
@@ -127,77 +107,14 @@ def _fisher(table, alpha):
                 ci=ci, ci_for="odds_ratio", ci_method="conditional exact", ci_upper_unbounded=ci[1] is None)
 
 
-def _wilson(events,total,alpha):
-    z = -st.NormalDist().inv_cdf(alpha/2)
-    p = events/total
-    center = p+z*z/(2*total)
-    span = z*math.sqrt(p*(1-p)/total+(z/(2*total))**2)
-    denom = 1+z*z/total
-    return (0.0 if not events else (center-span)/denom,
-            1.0 if events==total else (center+span)/denom)
-
-
-def risk_estimates(table,alpha,exact):
-    """First column is the event. Compare row 1 with row 2, without adding pseudo-counts."""
-    (a,b),(c,d) = table
-    n,m = a+b,c+d
-    p,q = a/n,c/m
-    diff = p-q
-    lo,hi = _wilson(a,n,alpha)
-    low,high = _wilson(c,m,alpha)
-    rd_ci = [diff-math.hypot(p-lo,high-q),diff+math.hypot(hi-p,q-low)]
-    rr = p/q if q else None
-    if a and c:
-        z = -st.NormalDist().inv_cdf(alpha/2)
-        delta = z*math.sqrt((1/a-1/n)+(1/c-1/m))
-        rr_ci = [rr*math.exp(-delta),rr*math.exp(delta)]
-        rr_method = "Katz log"
-    else:
-        # Simultaneous Wilson intervals with Bonferroni alpha/2 per risk.
-        lo,hi = _wilson(a,n,alpha/2)
-        low,high = _wilson(c,m,alpha/2)
-        rr_ci = [lo/high,hi/low if low>0 else None]
-        rr_method = "Bonferroni Wilson"
-    return dict(risks=[p,q],zero_cell=0 in (a,b,c,d),risk_difference=diff,
-                risk_difference_ci=rd_ci,risk_difference_ci_method="Newcombe Wilson",
-                risk_ratio=rr,risk_ratio_ci=rr_ci,risk_ratio_ci_method=rr_method,
-                risk_ratio_unbounded=rr is None,risk_ratio_ci_upper_unbounded=rr_ci[1] is None,
-                odds_ratio=exact["odds_ratio"],odds_ratio_unbounded=exact["odds_ratio_unbounded"],
-                odds_ratio_ci=exact["ci"],odds_ratio_ci_method="conditional exact",
-                odds_ratio_ci_upper_unbounded=exact["ci_upper_unbounded"])
-
-
-def fixed_margins(table,pearson=False):
-    """Sample conditional tables. For Fisher–Freeman–Halton compare table probabilities."""
-    import numpy as np
-    from scipy.special import gammaln
-    from scipy.stats import random_table
-    obs = np.asarray(table,dtype=int)
-    row,col = obs.sum(axis=1),obs.sum(axis=0)
-    expected = np.outer(row.astype(float),col)/obs.sum()
-    def statistic(t):
-        if pearson:
-            return (((t-expected)**2)/expected).sum(axis=(-2,-1))
-        return gammaln(t+1.).sum(axis=(-2,-1))
-    observed = statistic(obs)
-    rng = np.random.default_rng(42)
-    extreme = 0
-    draws = 9999
-    batch = max(1,100000//obs.size)
-    for start in range(0,draws,batch):
-        sample = random_table.rvs(row,col,size=min(draws-start,batch),random_state=rng)
-        extreme += int(np.count_nonzero(statistic(sample) >= observed-1e-12*max(1,abs(observed))))
-    p = (extreme+1)/(draws+1)
-    return dict(method="Pearson fixed margins" if pearson else "Fisher-Freeman-Halton",
-                draws=draws,seed=42,extreme=extreme,p=p,mc_se=math.sqrt(p*(1-p)/draws))
-
-
 def contingency(rows, spec):
     group, field = spec["group"], spec["field"]
     levels = spec["levels"]
     cats = spec.get("categories", list(dict.fromkeys(r[field] for r in rows)))
     if len(cats) < 2 or len(levels) < 2:
         raise ValueError("列联表至少需要两个行类别和两个列类别")
+    if spec["method"] == "fisher" and (len(cats),len(levels)) != (2,2):
+        raise ValueError("Fisher 仅支持 2×2 列联表，请核对类别范围")
     if len(levels)*len(cats) > 10000:
         raise ValueError("列联表维度过大，请核对是否误把编号当作分类变量")
     counts = Counter((r[group],r[field]) for r in rows)
@@ -211,24 +128,14 @@ def contingency(rows, spec):
     base = dict(categories=cats, observed=table, expected=expected,
                 groups=[dict(level=k,n=s) for k,s in zip(levels,row_sums)],
                 expected_below_5=sum(v<5 for row in expected for v in row))
-    base["diagnostics"] = dict(min_expected=min(map(min,expected)),expected_below_5=base["expected_below_5"],
-                               zero_cells=sum(v==0 for row in table for v in row),
-                               row_totals=row_sums,column_totals=col_sums)
+    if spec["method"] == "fisher":
+        return dict(**base, **_fisher(table,spec["alpha"]))
     chi2 = math.fsum((x-e)**2/e for row, exp in zip(table,expected) for x,e in zip(row,exp))
     df = (len(levels)-1)*(len(cats)-1)
     coeff = min(len(levels)-1,len(cats)-1)
     v = math.sqrt(chi2/(n*coeff))
-    base["cramers_v"] = v
-    exact = None
-    if df==1:
-        try:
-            exact = _fisher(table,spec["alpha"])
-            base.update(risk_estimates(table,spec["alpha"],exact),event=cats[0],reference_group=levels[1])
-        except ImportError as exc:
-            if spec["method"]=="fisher":
-                raise
-            base["inference_error"] = f"精确 OR 区间不可用，{exc}"
-    result = dict(base, statistic=chi2, df=df, effect_name="cramers_v", effect=v, correction=False)
+    result = dict(**base, statistic=chi2, df=df, effect_name="cramers_v", effect=v,
+                  cramers_v=v, correction=False)
     if df == 1:
         result["p"] = math.erfc(math.sqrt(chi2/2))
     elif df == 2:
@@ -236,29 +143,6 @@ def contingency(rows, spec):
     else:
         from scipy.stats import chi2 as dist
         result["p"] = float(dist.sf(chi2, df))
-    try:
-        if spec.get("sensitivity"):
-            if spec["method"]=="fisher":
-                result["sensitivity"] = [dict(method="chi2",p=result["p"],statistic=chi2,correction=False)]
-            else:
-                alt = dict(method="fisher",p=exact["p"]) if exact else fixed_margins(table)
-                result["sensitivity"] = [alt]
-        if spec.get("permutation"):
-            result["permutation"] = fixed_margins(table,pearson=True)
-    except (ImportError,ArithmeticError,ValueError) as exc:
-        result["inference_error"] = (result.get("inference_error","")+f" 列联表补充计算未完成，{exc}").strip()
-    if spec["method"]=="fisher":
-        if exact:
-            result.pop("df")
-            result.pop("correction")
-            return dict(result,**exact)
-        simulation = fixed_margins(table)
-        result.pop("df")
-        result.pop("correction")
-        # Probability ordering uses the sum of log-factorials, constant margins suppressed.
-        result.update(statistic=math.fsum(math.lgamma(v+1) for row in table for v in row),
-                      statistic_name="sum_log_cell_factorials",p=simulation["p"],
-                      p_method="conditional Monte Carlo",simulation=simulation)
     try:
         import numpy as np
         rng = np.random.default_rng(42)
@@ -270,7 +154,7 @@ def contingency(rows, spec):
             vs = np.sqrt((((sampled-means)**2/means).sum(axis=(1,2)))/(n*coeff))
         result.update(_interval(vs,"cramers_v",spec["alpha"],"within groups"))
     except (ImportError, ValueError) as exc:
-        result["inference_error"] = (result.get("inference_error","")+f" 未计算 Cramér V 区间，{exc}").strip()
+        result["inference_error"] = f"未计算 Cramér V 区间，{exc}"
     return result
 
 
@@ -312,5 +196,5 @@ def coefficients(x, beta, residual, spec):
         t = value/se
         table.append(dict(term=name,estimate=value,se=se,t=t,p=float(2*ss.t.sf(abs(t),df)),
                           ci=[value-critical*se,value+critical*se]))
-    holm(table,spec["alpha"],spec.get("coefficient_family","OLS.coefficients"))
+    holm(table,spec["alpha"])
     return dict(coefficient_table=table, ci_method="OLS t", residual_sd=float(scale))

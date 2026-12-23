@@ -77,12 +77,8 @@ def probe(path):
                 raise ValueError("文件截断")
             return
         if suffix == ".svg":
-            root = ET.parse(stream).getroot()
-            if root.tag.split("}")[-1] != "svg":
+            if ET.parse(stream).getroot().tag.split("}")[-1] != "svg":
                 raise ValueError("不是 SVG 文档")
-            visible = {"circle","ellipse","image","line","path","polygon","polyline","rect","text","use"}
-            if not any(n.tag.split("}")[-1] in visible for n in root.iter()):
-                raise ValueError("SVG 缺少图形与文字")
             return
         if suffix in (".zip", ".xlsx", ".docx", ".pptx"):
             with zipfile.ZipFile(stream) as archive:
@@ -135,11 +131,10 @@ class Copies:
         self.records = read_json(self.index) if self.index.is_file() else {}
         self.owned = {k: v["sha256"] for k, v in self.records.items()}
         self.requested = {}
-        self.targets = {}
 
     def previous(self, name, current):
         # Only trust a sealed prior run of the same case.
-        if name in self.owned or not (self.out / "contract.json").is_file():
+        if not (self.out / "contract.json").is_file():
             return False
         for older in sorted(self.out.parent.glob("run-*"), reverse=True):
             if older == self.out or older.is_symlink() or not re.fullmatch(r"run-\d+", older.name):
@@ -165,13 +160,10 @@ class Copies:
         if source == dest:
             probe(source)
             return
-        if (re.match(r"(?i)^(?:run-\d+|result\.json(?:\.new)?)(?:/|$)", name)
-                or any(part.startswith(".") for part in name.split("/"))):
+        if re.match(r"(?i)^(?:run-\d+|result\.json(?:\.new)?)(?:/|$)", name) or name.startswith("."):
             raise ValueError("不能改写运行目录、隐藏文件或根结果")
         if source.suffix.lower() != dest.suffix.lower():
             raise ValueError("不能靠修改扩展名转换文件格式")
-        if dest in self.targets and self.targets[dest] != name:
-            raise ValueError("多个不同路径在当前文件系统上指向同一文件")
         if name in self.requested:
             if self.requested[name] != origin:
                 raise ValueError("同一目标对应多个来源")
@@ -208,7 +200,6 @@ class Copies:
                 if tmp is not None:
                     tmp.unlink(missing_ok=True)
         self.requested[name] = origin
-        self.targets[dest] = name
         self.records[name] = {"source":origin, "sha256":token}
         self.owned[name] = token
 

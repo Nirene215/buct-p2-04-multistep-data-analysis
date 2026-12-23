@@ -7,12 +7,10 @@ import statistics as st
 import warnings
 from collections import defaultdict
 import inference
-import diagnostics
 
 
-_PAIRED = ("paired_t","wilcoxon")
-_METHODS = ("anova", "student", "welch", "kruskal", "mannwhitney", "chi2", "fisher", *_PAIRED)
-_BINARY = ("welch", "student", "mannwhitney")
+_METHODS = ("anova", "student", "welch", "kruskal", "mannwhitney", "chi2", "fisher")
+_BINARY = ("welch", "student", "mannwhitney", "fisher")
 
 
 def _check(spec, allowed, where):
@@ -24,15 +22,7 @@ def _check(spec, allowed, where):
 
 
 def _validate(records, fields, cfg):
-    _check(cfg, "measures group_by counts correlations method correlation_assumptions regressions tests alpha "
-                "sensitivity permutation correlation_family", "analysis")
-    def controls(item, key):
-        for option in ("sensitivity","permutation"):
-            if option in item and type(item[option]) is not bool:
-                raise ValueError(f"{option} 需为 true 或 false")
-        if key in item and (not isinstance(item[key],str) or not item[key].strip()):
-            raise ValueError(f"{key} 需为非空族名")
-    controls(cfg,"correlation_family")
+    _check(cfg, "measures group_by counts correlations method correlation_assumptions regressions tests alpha", "analysis")
     if "correlation_assumptions" in cfg and (not isinstance(cfg["correlation_assumptions"],str)
                                               or not cfg["correlation_assumptions"].strip()):
         raise ValueError("correlation_assumptions 应填已核实的相关推断依据，描述分析请省略")
@@ -80,18 +70,10 @@ def _validate(records, fields, cfg):
     if not isinstance(alpha, (int, float)) or not 0 < alpha < 1:
         raise ValueError("alpha 应在 (0,1) 内")
     for test in cfg.get("tests", []):
-        _check(test, "method field group levels categories assumptions sensitivity permutation family subject", "tests")
-        controls(test,"family")
+        _check(test, "method field group levels categories assumptions", "tests")
         categorical = test.get("method") in ("chi2","fisher")
         names([test.get("field")], columns if categorical else numeric, "tests.field")
-        paired = test.get("method") in _PAIRED
-        names([test.get("group")], numeric if paired else columns, "tests.group")
-        if paired and "levels" in test:
-            raise ValueError("配对检验使用同一行的前后两列，不能再指定 levels")
-        if "subject" in test:
-            if not paired or test["subject"] in (test["field"],test["group"]):
-                raise ValueError("subject 只能指定配对检验的独立编号列")
-            names([test["subject"]],columns,"tests.subject")
+        names([test.get("group")], columns, "tests.group")
         if test["field"] == test["group"]:
             raise ValueError("分组变量与检验指标须不同")
         if test.get("method") not in _METHODS:
@@ -158,23 +140,7 @@ def _optional(result, function, *args):
         json.dumps(values,allow_nan=False)
         result.update(values)
     except Exception as exc:
-        previous = result.get("inference_error","")
-        result["inference_error"] = (previous+" "+f"{function.__name__} 未完成，{type(exc).__name__}: {exc}").strip()
-    return result
-
-
-def _robust(result,samples,spec):
-    for key,fn in (("sensitivity",diagnostics.sensitivity),("permutation",diagnostics.permutation)):
-        if not spec.get(key):
-            continue
-        try:
-            value = fn(samples,spec["method"])
-            json.dumps(value,allow_nan=False)
-            result[key] = value
-            if key=="sensitivity" and any("reason" in item for item in value):
-                raise ValueError("部分敏感性检验未能完成，详见 sensitivity")
-        except Exception as exc:
-            result["inference_error"] = (result.get("inference_error","")+" "+f"{key} 未完成，{exc}").strip()
+        result["inference_error"] = f"{function.__name__} 未完成，{type(exc).__name__}: {exc}"
     return result
 
 
@@ -203,13 +169,9 @@ def _correlate(rows, spec):
     if not math.isfinite(r) or abs(r) > 1+1e-12:
         raise ArithmeticError("相关系数数值不稳定")
     r = max(-1.0, min(1.0, r))
-    check = dict(complete_pairs=len(x),x_ties=len(x)-len(set(x)),y_ties=len(y)-len(set(y)))
-    result = dict(r=r,diagnostics=check)
+    result = {"r": r}
     if spec.get("assumptions"):
-        check.update(x_shapiro=diagnostics.shapiro(raw_x),y_shapiro=diagnostics.shapiro(raw_y))
         _optional(result,inference.correlation,raw_x,raw_y,r,spec)
-        if len(x)>=3:
-            _robust(result,[raw_x,raw_y],spec)
     return result
 
 
@@ -232,8 +194,6 @@ def _simple_fit(rows,spec):
                rmse=math.sqrt(rss/n),mae=st.mean(map(abs,residual)),
                scope="样本内拟合，含截距，未作预测验证或因果推断",
                fallback="缺少 NumPy，采用标准库一元线性拟合，未计算条件数")
-    fit.update(slope=slope,diagnostics={"rss":rss,"mean_residual":st.mean(residual),
-                                       "status":"partial","reason":"标准库降级，未做影响点与异方差诊断"})
     if spec.get("assumptions"):
         fit["inference_error"] = "缺少 NumPy，未计算回归系数推断"
     return fit
@@ -261,13 +221,8 @@ def _regress(rows, spec):
                 r2=r2, adjusted_r2=1-(1-r2)*(len(rows)-1)/(len(rows)-p) if len(rows)>p else None,
                 rmse=float(np.sqrt(np.mean(residual**2))), mae=float(np.mean(np.abs(residual))),
                 scope="样本内拟合，含截距，未作预测验证或因果推断")
-    result["diagnostics"] = diagnostics.regression(x,residual,rows,x @ beta,bool(spec.get("assumptions")))
-    if p==2:
-        result["slope"] = float(beta[1])
     if spec.get("assumptions"):
         _optional(result,inference.coefficients,x,beta,residual,spec)
-        if p==2 and result.get("coefficient_table"):
-            result["slope_ci"] = result["coefficient_table"][1]["ci"]
     return result
 
 
@@ -275,42 +230,10 @@ class _Unverified(ValueError):
     pass
 
 
-def _paired(rows,spec):
-    before,after = spec["group"],spec["field"]
-    n = len(rows)
-    if n<2:
-        raise ValueError("配对检验需要至少两对完整观测")
-    if "subject" in spec and len({r[spec["subject"]] for r in rows})!=n:
-        raise ValueError("完整配对中存在重复受试者编号，须先确认重复测量设计")
-    d = [r[after]-r[before] for r in rows]
-    info = dict(pairs=n,before=before,after=after,zero_differences=d.count(0),
-                difference_shapiro=diagnostics.shapiro(d))
-    result = dict(design="paired",diagnostics=info,alternative="two-sided",
-                  mean_difference=st.mean(d),median_difference=st.median(d))
-    if spec["method"]=="paired_t":
-        from scipy.stats import t
-        sd = st.stdev(d)
-        if not sd:
-            raise ValueError("配对差无变异，t 无定义")
-        diff = result["mean_difference"]
-        se = sd/math.sqrt(n)
-        stat = diff/se
-        margin = float(t.isf(spec["alpha"]/2,n-1))*se
-        result.update(statistic=stat,p=float(2*t.sf(abs(stat),n-1)),df=n-1,cohen_dz=diff/sd,
-                      effect=diff,effect_name="mean_difference",ci=[diff-margin,diff+margin],
-                      ci_for="mean_difference",ci_method="paired t")
-    else:
-        result.update(diagnostics.signed_rank(d))
-        _optional(result,inference.bootstrap,[d],"wilcoxon",result["effect_name"],spec["alpha"])
-    return _robust(result,[d],spec)
-
-
 def _compare(rows, spec):
     method = spec["method"]
     if not isinstance(spec.get("assumptions"), str) or not spec["assumptions"].strip():
-        raise _Unverified("缺少抽样设计与方法适用依据，核实后填写 assumptions")
-    if method in _PAIRED:
-        return _paired(rows,spec)
+        raise _Unverified("缺少独立性及方法适用依据，请从设计与数据核实后填写 assumptions")
     if len(spec["levels"]) < 2 or (method in _BINARY and len(spec["levels"]) != 2):
         raise ValueError(f"{method} 的有效组数不符，请核对 levels")
     if method in ("chi2","fisher"):
@@ -322,8 +245,13 @@ def _compare(rows, spec):
     if min(map(len, samples)) < 2:
         raise ValueError(f"各组至少要有 2 个有效观测，实际 {[len(x) for x in samples]}")
     from scipy import stats as ss
-    base = diagnostics.grouped(samples,spec["levels"])
-    groups = base["groups"]
+    groups = [dict(level=k, n=len(x), mean=st.mean(x), sd=st.stdev(x), median=st.median(x),
+                   shapiro_p=float(ss.shapiro(x).pvalue) if 3 <= len(x) <= 5000 and min(x) < max(x) else None)
+              for k, x in zip(spec["levels"], samples)]
+    lev = None
+    if any(len({abs(v-g["median"]) for v in x}) > 1 for x, g in zip(samples, groups)):
+        lev = float(ss.levene(*samples, center="median").pvalue)
+    base = dict(groups=groups, levene_median_p=lev)
     if method in ("welch","student"):
         a, b = groups
         diff = a["mean"] - b["mean"]
@@ -340,11 +268,10 @@ def _compare(rows, spec):
             se = math.sqrt(u+v)
         t = diff/se
         margin = float(ss.t.isf(spec["alpha"]/2, df))*se
-        result = dict(**base, statistic=t, df=df, p=float(2*ss.t.sf(abs(t), df)),
+        return dict(**base, statistic=t, df=df, p=float(2*ss.t.sf(abs(t), df)),
                     effect_name="mean_difference",effect=diff, cohen_d=diff/pooled_sd,
                     mean_difference=diff, ci=[diff-margin, diff+margin], alternative="two-sided",
                     ci_for="mean_difference",ci_method=method+" t")
-        return _robust(result,samples,spec)
     if method == "mannwhitney":
         distinct = len(set(samples[0]+samples[1])) == len(rows)
         exact = distinct and min(map(len,samples)) <= 8 and len(rows)<=1000
@@ -369,8 +296,7 @@ def _compare(rows, spec):
         effect = float(h)/(len(rows)-1)
         result = dict(**base, statistic=float(h), df=len(groups)-1, p=float(p),
                       h_over_n_minus_one=effect,effect_name="h_over_n_minus_one",effect=effect)
-    _optional(result,inference.bootstrap,samples,method,result["effect_name"],spec["alpha"])
-    return _robust(result,samples,spec)
+    return _optional(result,inference.bootstrap,samples,method,result["effect_name"],spec["alpha"])
 
 
 def run(records, plan, out):
@@ -429,23 +355,13 @@ def run(records, plan, out):
         sid = f"{code}{len(results[category])+1}"
         register(sid, valid, missing)
         entry = dict(spec, id=sid, n=len(valid), excluded=len(missing))
-        entry.pop("permutation",None)
-        entry.pop("sensitivity",None)
-        entry["method_reason"] = diagnostics.REASONS[spec.get("method","OLS")]
         results[category].append(entry)
         try:
-            if spec.get("method") in _PAIRED:
-                units = [fields[spec[k]].get("unit") for k in ("group","field")]
-                if all(units) and units[0]!=units[1]:
-                    raise ValueError("配对列单位不一致，请先按字典换算至同一单位")
-                if not all(units):
-                    notes.append(f"{sid} 配对列单位信息不完整，须核实同量纲和同尺度")
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always", RuntimeWarning)
                 metrics = fn(valid, spec)
             json.dumps(metrics, allow_nan=False)
             entry.update(metrics, status="ok")
-            entry["method_reason"] += diagnostics.caveat(entry)
             if "inference_error" in metrics:
                 errors.append(f"{sid} {metrics['inference_error']}")
                 entry.update(status="partial", reason=metrics["inference_error"])
@@ -465,40 +381,24 @@ def run(records, plan, out):
             errors.append(f"{sid} {reason}")
         return entry
 
-    options = {k:cfg[k] for k in ("sensitivity","permutation") if k in cfg}
     for x, y in pairs:
         spec = dict(x=x, y=y, method=cfg.get("method", "pearson"))
         if cfg.get("correlation_assumptions"):
-            spec.update(assumptions=cfg["correlation_assumptions"],alpha=alpha,**options)
+            spec.update(assumptions=cfg["correlation_assumptions"],alpha=alpha)
         item = compute("correlations", "R", spec, _correlate, [x, y])
         if item["n"] == 2 and "r" in item:
             notes.append(f"{item['id']} 仅有两个有效数值对，相关系数绝对值必为 1")
         if "p" in item and item["method"] == "spearman" and item["n"]<500:
             notes.append(f"{item['id']} Spearman 的 p 为渐近近似，小样本或多并列值时建议按设计做置换检验")
-    if cfg.get("correlation_assumptions"):
-        inference.holm(results["correlations"],alpha,cfg.get("correlation_family","correlations"))
-    elif pairs and any(options.values()):
-        notes.append("缺少相关推断依据，仅报告描述性相关系数，未对关联做敏感性和置换推断。")
+    inference.holm(results["correlations"],alpha)
     for fit in cfg.get("regressions", []):
         if fit.get("assumptions"):
-            fit = dict(fit,alpha=alpha,coefficient_family=f"M{len(results['regressions'])+1}.coefficients")
+            fit = dict(fit,alpha=alpha)
         item = compute("regressions", "M", fit, _regress, fit["x"]+[fit["y"]])
         if item.get("residual_df") == 0 or item.get("condition_number", 0) > 1e8:
             notes.append(f"{item['id']} 零残差自由度或条件数过大，核对样本量、尺度与共线性")
-        checks = item.get("diagnostics",{})
-        if checks.get("breusch_pagan",{}).get("p",1)<alpha:
-            notes.append(f"{item['id']} 存在异方差迹象，需复核常规系数区间或另作稳健推断")
-        if checks.get("shapiro",{}).get("p",1)<alpha:
-            notes.append(f"{item['id']} 残差分布偏离正态，复核误差模型与区间适用性")
     for test in cfg.get("tests", []):
-        test = dict(options,**test)
         group, field = test["group"], test["field"]
-        if test["method"] in _PAIRED:
-            cols = [group,field]+([test["subject"]] if "subject" in test else [])
-            item = compute("tests","T",dict(test,alpha=alpha),_compare,cols)
-            if item.get("diagnostics",{}).get("difference_shapiro",{}).get("p",1)<alpha:
-                notes.append(f"{item['id']} 配对差偏离正态，核对对称性、极端值和抽样依据")
-            continue
         levels = test.get("levels", list(dict.fromkeys(r[group] for r in records if r[group] is not None)))
         accepted = set(levels)
         cats = set(test.get("categories", []))
@@ -509,17 +409,10 @@ def run(records, plan, out):
                 notes.append(f"{item['id']} 有组 n<5，Kruskal–Wallis 渐近 p 值可能不可靠")
             if item["method"] in ("anova","student") and (item["levene_median_p"] or 0) < alpha:
                 notes.append(f"{item['id']} 方差齐性存疑或无法诊断，请复核 {item['method']} 适用性")
-            if item["method"] in ("anova","student","welch") and any(
-                    g.get("p",1)<alpha for g in item["diagnostics"]["shapiro"]):
-                notes.append(f"{item['id']} 部分组偏离正态，核对样本量、极端值与稳健分析结果")
             if item["method"] == "chi2" and item["expected_below_5"]:
                 notes.append(f"{item['id']} 存在期望频数小于 5 的格子，请复核卡方近似，2×2 可考虑 Fisher")
             if item.get("odds_ratio_unbounded"):
                 notes.append(f"{item['id']} 样本 OR 无有限上界，null 表示正无穷")
-            if item.get("risk_ratio_unbounded"):
-                notes.append(f"{item['id']} 参照组事件数为零，RR 无有限上界，null 表示正无穷")
-            if item.get("simulation"):
-                notes.append(f"{item['id']} 多类别 Fisher 用固定边际模拟近似，详见 simulation.mc_se")
             if item.get("bootstrap") and any(g["n"]<5 for g in item["groups"]):
                 notes.append(f"{item['id']} 组内样本很少，自助区间可能偏窄或退化")
     inference.holm(results["tests"],alpha)

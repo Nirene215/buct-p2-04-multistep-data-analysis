@@ -109,7 +109,7 @@ def table(lines, headings, rows):
     lines.append("")
 
 
-def content(state, out):
+def render(state, out):
     s = state
     lines = [f"# {cell(s.get('title') or s['case_id'] or '数据分析')}", "",
              f"案例 {cell(s['case_id'])} · {s['run_dir']} · **{s['status']}** · v{s['version']}", ""]
@@ -164,41 +164,16 @@ def content(state, out):
         ("counts","类别频数", "id field level n total proportion"),
         ("correlations","完整数据对的相关性", "id method x y n excluded r ci p p_holm reason"),
         ("regressions","样本内线性拟合", "id y x n intercept coefficients r2 rmse reason"),
-        ("tests","组间及配对比较", "id method group levels field n statistic df p p_holm effect_name effect ci_for ci reason")]
+        ("tests","独立组比较", "id method group levels field n statistic df p p_holm effect_name effect ci_for ci reason")]
     for key, title, names in panels:
         data = s["statistics"].get(key, [])
         if data:
             lines += ["### " + title + ("（前 32 项）" if len(data) > 32 else "")]
             table(lines, names.split(), [[item.get(k) for k in names.split()] for item in data[:32]])
-    methods = [r for k in ("correlations","regressions","tests") for r in s["statistics"].get(k,[])]
-    if methods:
-        lines += ["### 设计、诊断与推断", "", "区间置信水平由 alpha 决定。Holm 控制族错误率，BH 控制发现中的错误比例期望。"
-                  "诊断只用于识别风险，观察性关联不说明因果。"]
-        table(lines,["编号","选择依据","设计前提","比较族","alpha","Holm p","BH p"],
-              [[r.get(k) for k in ("id","method_reason","assumptions","family","alpha","p_holm","p_bh")] for r in methods[:96]])
-        for item in methods[:96]:
-            detail={k:item[k] for k in ("diagnostics","coefficient_table","sensitivity","permutation","simulation") if item.get(k)}
-            if detail:
-                lines += [f"<details><summary>{cell(item['id'])} 诊断、系数与补充分析</summary>", "",
-                          "```json",json.dumps(detail,indent=2,ensure_ascii=False).replace("<","\\u003c").replace("`","\\u0060"),"```","","</details>",""]
-        binary=[r for r in methods if "risk_difference" in r]
-        if binary:
-            lines += ["### 二分类效应", "", "按 levels 的首组相对次组，事件取 categories 首项。"
-                      "空值及无界端点结合零格标志和区间方法解读，详见统计结果。"]
-            keys="id levels event observed risk_difference risk_difference_ci risk_ratio risk_ratio_ci odds_ratio odds_ratio_ci zero_cell".split()
-            table(lines,keys,[[r.get(k) for k in keys] for r in binary[:32]])
-        if any("cramers_v" in r for r in methods):
-            table(lines,["编号","Cramér’s V","低期望频数格数","模拟信息"],[
-                [r.get(k) for k in ("id","cramers_v","expected_below_5","simulation")] for r in methods if "cramers_v" in r][:32])
     if (out / "statistics.json").is_file():
         lines += ["详细方法与可用诊断见 [statistics.json](statistics.json)。按编号查 [lineage.json](lineage.json) 的原始行号，"
                   "再以 `_row` 回查 [raw.csv](raw.csv)。分组内的排除数限于本组。", ""]
-    if s["figures"]:
-        lines += ["## 图形与选择依据", ""]
-    for i,fig in enumerate(s["figures"]):
-        if i<len(s.get("chart_reasons",[])):
-            reason=s["chart_reasons"][i]
-            lines += [f"**{reason['id']}** · {reason['reason']}", ""]
+    for fig in s["figures"]:
         lines += [f"![{cell(fig.get('type', 'figure'))}]({fig.get('png') or fig['svg']})", "",
                   f"{cell(fig['caption'])} [图源数据]({fig['data']}) · [绘图统计]({fig['geometry']}) · [SVG]({fig['svg']})", ""]
     lines += ["## 局限与未决事项", ""]
@@ -219,10 +194,4 @@ def content(state, out):
         lines += ["[汇总复算](checks.csv)逐项核对样本数、缺失、均值、标准差、中位数、极值和行号。"]
     if (out / "pair_checks.csv").exists():
         lines += ["[相关复算](pair_checks.csv)核对配对行与可计算的相关系数。"]
-    if (out/"report_checks.json").exists():
-        lines += ["[报告数值来源与模型复算](report_checks.json)列出结果表路径、原始精度及可独立复算的模型指标。"]
-    return "\n".join(lines)+"\n"
-
-
-def render(state,out):
-    (out/"report.md").write_text(content(state,out),encoding="utf-8")
+    (out / "report.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
