@@ -1,5 +1,6 @@
 """Read common output contracts, bind measured values and validate local deliverables."""
 import csv
+import json
 import math
 import re
 from pathlib import Path
@@ -18,6 +19,7 @@ _META = _CONTAINER | {"type", "items", "additionalProperties", "required_files",
                       "$schema", "$id", "format", "nullable", "examples", "default", "uniqueItems"}
 _FILE = re.compile(r"\.(?:csv|tsv|xlsx|jsonl?|txt|md|sql|py|html|png|svg|jpe?g|pdf|docx|pptx|zip)$", re.I)
 _NONE = object()
+_PATH_ARRAY = {"path[]", "file[]", "paths", "path_array", "list[path]", "array[path]", "array<path>"}
 
 
 def _kind(x):
@@ -28,12 +30,19 @@ def _kind(x):
 
 def _rule(raw):
     if isinstance(raw, str):
+        if _kind(raw) in _PATH_ARRAY:
+            return {"type":"array", "items":"path"}
         if _kind(raw) in _TYPES:
             return {"type":_kind(raw)}
         if _FILE.search(raw) and not re.search(r"\s", raw):
             return {"type":"path", "value":raw}
-    if isinstance(raw, list) and len(raw) == 1:
-        return {"type":"array", "items":raw[0]}
+    if isinstance(raw, list):
+        if raw and all(isinstance(t,str) and _FILE.search(t) for t in raw):
+            return {"type":"array", "items":"path", "value":raw}
+        if len(raw) == 1:
+            return {"type":"array", "items":raw[0]}
+    if isinstance(raw,dict) and _kind(raw.get("type")) in _PATH_ARRAY:
+        return {**raw,"type":"array","items":"path"}
     return raw if isinstance(raw, dict) else {}
 
 
@@ -43,13 +52,27 @@ def _path_rule(rule):
 
 
 def _target(rule):
-    if _kind(rule.get("type")) in ("object", "array") or "properties" in rule:
+    if _kind(rule.get("type")) not in (None,"string","path") or "properties" in rule or "items" in rule:
         return None
     v = rule.get("path", rule.get("filename", rule.get("value")))
+    if _kind(v) in _TYPES and "type" not in rule:
+        return None
     if isinstance(v, str) and (_kind(rule.get("type")) == "path" or _FILE.search(v)
                                or "filename" in rule or "path" in rule):
         return v
     return None
+
+
+def _targets(rule):
+    """A list of filenames is a delivery requirement, not a source of measurements."""
+    raw = rule.get("value")
+    if not isinstance(raw, list) or not raw or ("array" not in _options(rule) and "items" not in rule):
+        return []
+    paths = [_target(r) if isinstance(r, dict) else r for r in raw]
+    typed = _path_rule(_rule(rule.get("items")))
+    if all(isinstance(p, str) and (typed or _FILE.search(p)) for p in paths):
+        return paths
+    return []
 
 
 def _schema(spec):
@@ -92,7 +115,13 @@ def _schema(spec):
             if _kind(spec.get("type")) != "object":
                 ignored.update(("path", "filename", "name", "field", "key", "label", "unit"))
             if _kind(spec.get("type")) == "object":
-                collect(spec.get("value"), True)
+                obj = spec.get("value")
+                if isinstance(obj, dict) and _CONTAINER.intersection(obj):
+                    sub, required_sub = _schema(obj)
+                    for key,item in sub.items():
+                        add(key, item, key in required_sub)
+                else:
+                    collect(obj, True)
         collect({k:v for k,v in spec.items() if k not in ignored}, True)
     else:
         collect(spec, True)
@@ -105,31 +134,43 @@ def fields_of(spec):
 
 def _file_specs(spec):
     """Yield (declared role, output-relative filename). Never treat filenames as result keys."""
-    items = spec.get("required_files", []) if isinstance(spec, dict) else []
-    if isinstance(items, str):
-        items = [items]
-    if isinstance(items, dict):
-        if any(isinstance(items.get(k), str) for k in ("value", "path", "filename")):
-            items = [items]
-        else:
-            items = [dict({"name":key}, **item) if isinstance(item, dict)
-                     else {"name":key, "path":item if isinstance(item, str) and not _FILE.search(key) else key,
-                           "required":item is not False}
-                     for key,item in items.items()]
-    if not isinstance(items, list):
-        yield "", ""
-        return
-    for item in items:
+    def entries(item, role=""):
         if isinstance(item, str):
-            yield "", item
+            yield role, item
+        elif isinstance(item, list):
+            for child in item:
+                yield from entries(child, role)
         elif isinstance(item, dict):
             if item.get("required") is False:
-                continue
-            name = item.get("name") or item.get("field") or item.get("key") or ""
-            target = item.get("path") or item.get("filename") or item.get("value") or item.get("file") or name
-            yield (name if isinstance(name, str) else ""), (target if isinstance(target, str) else "")
+                return
+            name = item.get("name") or item.get("field") or item.get("key") or role
+            name = name if isinstance(name, str) else ""
+            names = ("path","filename","value","file","paths")
+            if any(k in item for k in names):
+                target = next(item[k] for k in names if k in item)
+                if isinstance(target, (list, str)):
+                    yield from entries(target, name)
+                else:
+                    yield name, ""
+            elif name or "type" in item or not item:
+                yield name, name
+            else:
+                for k, child in item.items():
+                    if child is False or isinstance(child,dict) and child.get("required") is False:
+                        continue
+                    if _FILE.search(k) or child is True:
+                        yield "", k
+                    else:
+                        yield from entries(child, k)
         else:
-            yield "", ""
+            yield role, ""
+
+    if isinstance(spec, dict) and spec.get("required_files") != {}:
+        yield from entries(spec.get("required_files", []))
+    fields, required = _schema(spec)
+    for k,rule in fields.items():
+        if k in required and rule:
+            yield from _file_specs(rule)
 
 
 def required_files(spec):
@@ -140,8 +181,8 @@ def required_files(spec):
             if key in required:
                 if _target(rule):
                     yield _target(rule)
-                elif _kind(rule.get("type")) == "array" and isinstance(rule.get("value"),list):
-                    yield from (f for f in rule["value"] if isinstance(f,str) and _FILE.search(f))
+                elif _targets(rule):
+                    yield from _targets(rule)
                 else:
                     yield from visit(rule)
     paths = [p for _,p in _file_specs(spec)]
@@ -161,7 +202,8 @@ def validate(value, rule, loc):
     """Structural checks. Unknown schema types are reported rather than assumed valid."""
     rule = _rule(rule)
     options = _options(rule)
-    if not options and any(k in rule for k in ("properties","fields","required_fields")):
+    if not options and (any(k in rule for k in ("properties","fields","required_fields"))
+                        or isinstance(rule.get("required"), (list,dict))):
         options = ["object"]
     elif not options and "items" in rule:
         options = ["array"]
@@ -190,6 +232,12 @@ def validate(value, rule, loc):
         if rule.get("additionalProperties") is False:
             issues.extend(f"{loc}/{key}: extra field" for key in sorted(value.keys() - nested.keys()))
     if isinstance(value, list):
+        if _targets(rule) and value != _targets(rule):
+            issues.append(f"{loc}: 路径数组与契约指定的文件或顺序不符")
+        if rule.get("uniqueItems") is True:
+            keys = {json.dumps(v, sort_keys=True, ensure_ascii=False) for v in value}
+            if len(keys) != len(value):
+                issues.append(f"{loc}: duplicate array items")
         for i, elem in enumerate(value):
             issues.extend(validate(elem, rule.get("items"), f"{loc}/{i}"))
     for obj, lower, upper in ((str, "minLength", "maxLength"), (list, "minItems", "maxItems"),
@@ -273,6 +321,8 @@ _ASSETS = {
     "checks.csv":"checks validation validation_checks 复算",
     "sql_checks.json":"sql_checks",
     "figure_checks.json":"figure_checks",
+    "report_checks.json":"report_checks",
+    "chart_reasons.json":"chart_reasons",
     "joined.csv":"joined joined_data joined_table",
     "joins.json":"joins join_report",
     "join_lineage.csv":"join_lineage",
@@ -284,6 +334,47 @@ _ASSETS = {
 }
 _ALIASES = {key:source for source,names in _ASSETS.items() for key in names.split()}
 _CHART = {"figure","fig","chart","plot","image","visualization","图表","图","散点图","箱线图"}
+_CHARTS = {"figures","plots","charts","figure_paths","chart_paths","plot_paths","图表列表"}
+_CHART_TYPES = {
+    "correlation_heatmap":"heatmap", "corr_heatmap":"heatmap", "相关热图":"heatmap",
+    "grouped_bar":"grouped_bar", "均值柱图":"grouped_bar", "paired_slope":"paired_slope",
+    "配对坡度图":"paired_slope", "scatter_fit":"scatter_fit", "regression_plot":"scatter_fit",
+    "fit_plot":"scatter_fit", "拟合图":"scatter_fit", "forest":"forest", "森林图":"forest",
+    "heatmap":"heatmap","histogram":"hist","boxplot":"box","散点图":"scatter","箱线图":"box",
+    **{k:k for k in ("hist","box","line","scatter","mean","bar")}
+}
+
+
+def _chart_type(name):
+    # Match the complete compound name before its parts (scatter_fit vs scatter).
+    padded = "_" + name + "_"
+    return next((kind for k,kind in _CHART_TYPES.items() if "_"+k+"_" in padded), None)
+
+
+# Aliases only resolve keys actually present in a measured statistical record.
+_STAT_KEYS = {
+    "p_value":"p", "pvalue":"p", "holm_p":"p_holm", "bh_p":"p_bh", "effect_size":"effect",
+    "confidence_interval":"ci", "correlation_coefficient":"r", "corr":"r", "相关系数":"r",
+    "or":"odds_ratio", "rr":"risk_ratio", "rd":"risk_difference",
+    "or_ci":"odds_ratio_ci", "rr_ci":"risk_ratio_ci", "rd_ci":"risk_difference_ci",
+    "beta":"slope", "beta_ci":"slope_ci", "r_squared":"r2", "cramer_v":"cramers_v",
+    "adjusted_r_squared":"adjusted_r2", "correlation_ci":"ci", "r_ci":"ci",
+    "n_pairs":"n", "pair_count":"n", "paired_n":"n", "n_complete":"n",
+}
+_STATS = {
+    "correlations":("correlation","corr","pearson","spearman"),
+    "regressions":("regression","linear_regression","ols"),
+    "tests":("test","fisher","chi2","welch","student","mannwhitney","anova","kruskal","paired_t","wilcoxon")
+}
+_METHOD_OBJECTS = {name for names in _STATS.values() for name in names}
+_SCALARS = {
+    "correlations":set("r r_ci correlation_coefficient 相关系数 n_pairs pair_count paired_n n_complete".split()),
+    "regressions":set("r2 adjusted_r2 rmse mae coefficients coefficient_table slope slope_ci intercept residual_df residual_sd".split()),
+    "tests":set("odds_ratio risk_ratio risk_difference odds_ratio_ci risk_ratio_ci risk_difference_ci cramers_v "
+                "statistic effect effect_name mean_difference levene_median_p".split())
+}
+_COMMON = set("p p_bh p_holm reject_bh reject_holm family family_size ci ci_method ci_for "
+              "method_reason diagnostics sensitivity permutation".split())
 _QUALITY = {
     "rows_in":"input_rows raw_rows original_rows rows_before n_input n_raw original_count 原始行数",
     "rows_out":"retained retained_rows kept kept_rows cleaned_rows rows_after row_count n_rows n_clean n_retained final_rows 保留行数",
@@ -311,10 +402,12 @@ class _Fill:
         self.summary = state.get("summary", [])
         self.overall = [r for r in self.summary if not r.get("group") and r.get("status","ok") == "ok"]
         self.stats = state.get("statistics", {})
+        self.stat_ids = {id(rec) for family in _STATS for rec in self.stats.get(family, [])}
         self.figures = state.get("figures", [])
         self.declared = list(_file_specs(spec))
         self.files = review.get("files", {})
         self.prefix = out.name + "/"
+        self.problems = []
 
     def artifact(self, name, target=None):
         key = _asset_key(name)
@@ -340,15 +433,19 @@ class _Fill:
             if path and (not suffix or Path(path).suffix == suffix):
                 return path
         extension = suffix.lstrip(".") or ("svg" if key.endswith("_svg") else "png")
-        options = self.figures
-        chart = False
-        for candidate in (key, stem):
-            if re.sub(r"_(png|svg)$","",candidate) in _CHART:
-                chart = True
-            matches = [f for f in self.figures if f.get("type") in candidate.split("_")]
-            if matches:
-                options, chart = matches, True
-                break
+        kind = _chart_type(key) or _chart_type(stem)
+        chart = kind or any(re.sub(r"_(png|svg)$","",k) in _CHART | _CHARTS for k in (key,stem))
+        options = [f for f in self.figures if kind is None or f.get("type") == kind]
+        if kind == "forest":
+            label = "_" + key + "_" + stem + "_"
+            effects = {code for code,full in (("or","odds_ratio"),("rd","risk_difference"))
+                       if "_"+code+"_" in label or "_"+full+"_" in label}
+            if effects:
+                def same_effect(fig):
+                    geom = read_json(local(self.out, fig["geometry"]))
+                    effect = geom.get("spec",{}).get("effect")
+                    return len(effects) == 1 and effect in effects
+                options = [f for f in options if same_effect(f)]
         if chart and extension in ("png", "svg") and len(options) == 1:
             if not suffix and not key.endswith("_png") and "png" not in options[0]:
                 return options[0].get("svg")
@@ -359,20 +456,49 @@ class _Fill:
         if target == "result.json":
             return target
         local(self.out.parent, target)
-        if target in self.copies.requested:
-            known = self.copies.requested[target]
-            if isinstance(existing, str) and existing.startswith(self.prefix) and existing != self.prefix + known:
-                raise ValueError("同一必交路径已有不同文件")
-            return target
         origin = self.files.get(target)
         if origin is None and isinstance(existing, str) and existing.startswith(self.prefix):
             origin = existing[len(self.prefix):]
         if origin is None:
             origin = self.artifact(name, target)
+        if not origin and target in self.copies.requested:
+            return target
         if not origin:
             raise ValueError(f"无法唯一对应 {target}，可在 review.files 中指定本轮实际文件")
         self.copies.copy(target, origin)
         return target
+
+    def statistic(self, key, rule):
+        """Select a single record by family, method or ID, never by position."""
+        scalar = _STAT_KEYS.get(key, key)
+        for family, aliases in _STATS.items():
+            rows = self.stats.get(family, [])
+            for alias in aliases:
+                if key == alias or key.startswith(alias + "_"):
+                    if alias not in ("test","regression","linear_regression","correlation","corr"):
+                        rows = [r for r in rows if _key(str(r.get("method",""))) == alias]
+                    if len(rows) != 1:
+                        return None
+                    if key == alias:
+                        if family == "correlations" and not ("object" in _options(rule) or fields_of(rule)):
+                            return rows[0].get("r")
+                        return rows[0]
+                    item = key[len(alias)+1:]
+                    if family == "correlations" and item == "coefficient":
+                        return rows[0].get("r")
+                    return rows[0].get(_STAT_KEYS.get(item,item))
+            for record in rows:
+                code = _key(str(record.get("id","")))
+                if code and key.startswith(code + "_"):
+                    item = key[len(code)+1:]
+                    return record.get(_STAT_KEYS.get(item,item))
+            if scalar in _SCALARS[family] or key in _SCALARS[family]:
+                return rows[0].get(scalar) if len(rows) == 1 else None
+        if scalar in _COMMON:
+            # v2 gave unqualified test statistics priority. Scoped fields avoid ambiguity.
+            rows = self.stats.get("tests") or self.stats.get("correlations") or self.stats.get("regressions",[])
+            return rows[0].get(scalar) if len(rows) == 1 else None
+        return _NONE
 
     def metric(self, name, scope=None):
         matches = []
@@ -398,8 +524,26 @@ class _Fill:
                 return row["group"][name]
             if key in ("path", "file", "chart", "figure") and (row.get("png") or row.get("svg")):
                 return row.get("png") or row["svg"]
+            if key in ("chart_type","figure_type") and "type" in row:
+                return row["type"]
+            if key in _STAT_KEYS:
+                return row.get(_STAT_KEYS[key])
             return self.metric(key, row)
-        if key in ("figures","plots","charts","figure_paths","chart_paths","plot_paths","图表列表"):
+        if key == "chart_reasons":
+            reasons = s.get("chart_reasons") or s.get("main_results",{}).get(key)
+            if not reasons:
+                return None
+            return [dict(r,geometry=self.prefix+r["geometry"]) if r.get("geometry") and
+                    not r["geometry"].startswith(self.prefix) else r for r in reasons]
+        if key == "report_checks" and ("object" in options or fields_of(rule)):
+            proof = read_json(local(self.out,"report_checks.json"))
+            # The proof sidecar is relative to this run. Qualify references when moving them into result.json.
+            if "verified" in proof:
+                proof["verified"] = [self.prefix + p for p in proof["verified"]]
+            if "finding_pointers" in proof:
+                proof["finding_pointers"] = [self.prefix + "audit.json#" + p for p in proof["finding_pointers"]]
+            return proof
+        if key in _CHARTS:
             if not self.figures:
                 return None
             data = [{k:self.prefix + v if k in ("png","svg","data","geometry") else v for k,v in fig.items()}
@@ -426,8 +570,11 @@ class _Fill:
             return s.get("quality") or None
         if key in ("checks","requirements","joins") and ("array" in options or "object" in options):
             return s.get(key)
-        if key in ("queries","query_results"):
-            return s.get("main_results",{}).get("queries") or None
+        if key in ("queries","query_results","query_paths","query_files"):
+            rows = s.get("main_results",{}).get("queries",[])
+            if key in ("query_paths","query_files") or _path_rule(_rule(rule.get("items"))):
+                return [q["file"] for q in rows if q.get("file")] or None
+            return rows or None
         if key in ("crosscheck","reconciliation"):
             return s.get("crosscheck")
         if key in ("evidence","证据") and not fields_of(rule):
@@ -438,13 +585,10 @@ class _Fill:
         qname = _QNAMES.get(key, key)
         if qname in qa:
             return qa[qname]
+        stat = self.statistic(key, rule)
+        if stat is not _NONE:
+            return stat
         pairs = self.stats.get("correlations", [])
-        if len(pairs) == 1 and pairs[0].get("status","ok") == "ok":
-            pair = pairs[0]
-            if key in ("corr","r","correlation","correlation_coefficient","相关系数",pair["method"]+"_r",pair["method"]):
-                return pair if "object" in options else pair["r"]
-            if key in ("n_pairs","pair_count","paired_n","n_complete"):
-                return pair["n"]
         if key in ("rows","used_rows","source_rows","row_ids","sample_ids","样本编号"):
             ref = pairs[0] if len(pairs) == 1 else self.overall[0] if not pairs and len(self.overall) == 1 else None
             if not ref:
@@ -457,44 +601,56 @@ class _Fill:
                     return None
                 return bind({"$column":ids[0],"used_by":ref["id"]},s,self.out)
             return bind({"$json":"lineage.json","pointer":"/"+ref["id"]+"/used"},s,self.out)
-        for items, names in (("tests", {"p_value":"p","p":"p","p_holm":"p_holm","statistic":"statistic",
-                                      "ci":"ci","confidence_interval":"ci","effect_size":"effect","effect":"effect",
-                                      "effect_name":"effect_name"}),
-                             ("regressions",{"r2":"r2","rmse":"rmse","mae":"mae","coefficients":"coefficients"})):
-            group = self.stats.get(items, [])
-            if len(group) == 1 and key in names:
-                return group[0].get(names[key])
         if key == "unit" and len(self.overall) == 1:
             return self.overall[0].get("unit")
         if key == "title":
             return s.get("title")
         return self.metric(key)
 
-    def resolve(self, name, rule, supplied=_NONE, row=None, explicit=False):
+    def resolve(self, name, rule, supplied=_NONE, row=None, explicit=False, member=False):
         rule = _rule(rule)
         target = _target(rule)
         options = _options(rule)
         nested, required = _schema(rule)
         value = supplied
+        if explicit and value is None:
+            return None
+        array = "array" in options or "items" in rule
+        matches = [t for k,t in self.declared if k == name and k] if row is None and not member else []
+        fixed = _targets(rule)
+        sub = _rule(rule.get("items"))
+        path_array = array and (_path_rule(sub) or "string" in _options(sub) or not sub)
+        if not fixed and (path_array or not options and not nested and (len(matches) > 1 or _key(name) in _CHARTS)):
+            fixed = matches
+        if fixed:
+            if explicit and (not isinstance(value,list) or len(value) != len(fixed)):
+                raise ValueError("手工文件数组长度与指定目标数量不一致")
+            targets = []
+            for i, dest in enumerate(fixed):
+                try:
+                    targets.append(self.deliver(name, dest, value[i] if explicit else None))
+                except Exception as exc:
+                    self.problems.append(f"{name}/{i} ({dest}): {exc}")
+                    targets.append(None)
+            return targets
         if not explicit and name == "sources" and isinstance(value, list) and _path_rule(_rule(rule.get("items"))):
             value = [self.prefix + "snapshot/" + item["path"] for item in value]
         if not explicit and name == "artifacts" and isinstance(value,dict) and "array" in options:
             value = list(value.values())
-        if value is _NONE and _kind(rule.get("type")) == "array" and isinstance(rule.get("value"), list):
-            targets = rule["value"]
-            if targets and all(isinstance(t, str) and _FILE.search(t) for t in targets):
-                value = [self.deliver(name, t) for t in targets]
         expects_file = _path_rule(rule) or "string" in options and _asset_key(name) in _ALIASES
-        if not target and row is None and ("array" not in options and "object" not in options):
-            matches = [t for k,t in self.declared if k == name and k]
-            if len(matches) == 1:
+        if not target and not array and "object" not in options:
+            if len(matches) == 1 and (not options or "string" in options or expects_file):
                 target = matches[0]
+            elif len(matches) > 1 and expects_file:
+                raise ValueError("同名文件要求有多个目标，需数组或显式映射")
         if target:
             return self.deliver(name, target, value)
         if value is _NONE and (row is not None or not expects_file):
             value = self.semantic(name, rule, row)
         if value is _NONE or value is None:
-            if not nested and row is None and not any(k in options for k in ("array", "object","number","integer")):
+            auto_file = expects_file or not (_key(name) in _METRIC or
+                        re.match(r"^(?:mean|average|avg)_",_key(name)) and not _key(name).endswith(("_path","_plot","_chart")))
+            if auto_file and not nested and row is None and not array and not any(k in options for k in ("object","number","integer")):
                 path = self.artifact(name)
                 if path:
                     aliases = [t for k,t in self.declared if t and self.artifact(k,t) == path]
@@ -504,11 +660,26 @@ class _Fill:
             value = None
         if nested and (value is None or isinstance(value, dict)):
             obj = value or {}
-            scoped = obj if row is not None else None
+            # Keep inferential aliases on the same test or model, including inside arrays.
+            statistical = id(value) in self.stat_ids or _key(name) in _METHOD_OBJECTS
+            scoped = obj if row is not None or statistical else None
             result = {}
             for key, sub in nested.items():
                 given = obj.get(key, _NONE) if scoped is None else _NONE
-                v = self.resolve(key, sub, given, scoped, explicit)
+                before = len(self.problems)
+                try:
+                    v = self.resolve(key, sub, given, scoped, explicit and key in obj)
+                except Exception as exc:
+                    if key in required or explicit and key in obj:
+                        self.problems.append(f"{name}/{key}: {exc}")
+                    v = None
+                if key not in required and not (explicit and key in obj) and (
+                        len(self.problems) > before or v is None or validate(v,sub,key)):
+                    del self.problems[before:]
+                    continue
+                if (key in required and v is None and key not in obj
+                        and ("null" in _options(sub) or sub.get("nullable") is True)):
+                    self.problems.append(f"{name}/{key}: 未确定的必填项不能自动用 null 代替")
                 if v is not None or key in required:
                     result[key] = v
             if explicit and row is None:
@@ -516,8 +687,8 @@ class _Fill:
             return result or None
         if isinstance(value, list) and rule.get("items"):
             sub = _rule(rule["items"])
-            return [self.resolve(name, sub, member, member if isinstance(member, dict) else None, explicit)
-                    for member in value]
+            return [self.resolve(name, sub, v, v if isinstance(v, dict) else None, explicit, member=True)
+                    for v in value]
         return value
 
 
@@ -580,6 +751,9 @@ def _preflight(result, spec, out, pending):
                 walk(v, item, f"{loc}/{i}")
         elif x is not None:
             source = bool(re.search(r"/(?:sources|queries|evidence)/\d+/path$|/crosscheck/other/path$", loc))
+            if re.search(r"/report_checks/(?:verified|finding_pointers)/\d+$",loc) and isinstance(x,str):
+                check(x.partition("#")[0],loc)
+                return
             if re.search(r"/(?:issues|exceptions|uncertainty|limitations|findings)(/\d+)?$", loc) and not _path_rule(rule):
                 return
             if source or _path_rule(rule) or (isinstance(x,str) and (
@@ -664,7 +838,13 @@ def assemble(state, spec, review, out, checkpoint=False):
                         supplied = result[key]
                     else:
                         supplied = _NONE
+                    before = len(mapper.problems)
                     v = mapper.resolve(key,rule,supplied,explicit=key in values)
+                    if key not in required and key not in values and (
+                            len(mapper.problems)>before or v is None or validate(v,rule,key)):
+                        del mapper.problems[before:]
+                        result.pop(key,None)
+                        continue
                     if v is None and key in required and supplied is _NONE and "null" in _options(rule):
                         problems.append(f"{key}: 无法确定，可复核后显式说明空值依据")
                     if v is not None or key in required or key in values:
@@ -675,9 +855,11 @@ def assemble(state, spec, review, out, checkpoint=False):
                         problems.append(f"{key}: {type(exc).__name__}: {exc}")
             for name, filename in [*mapper.declared, *(("",p) for p in mapper.files)]:
                 try:
-                    mapper.deliver(name, filename, result.get(name))
+                    if filename not in copies.requested:
+                        mapper.deliver(name, filename, result.get(name))
                 except Exception as exc:
                     problems.append(f"required_files ({filename}): {exc}")
+            problems.extend(mapper.problems)
             copies.save()
         except Exception as exc:
             problems.append(f"契约适配 {type(exc).__name__}: {exc}")

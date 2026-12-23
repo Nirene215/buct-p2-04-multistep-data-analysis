@@ -1,4 +1,4 @@
-# 运行接口与复核指南 · 2.0.0
+# 运行接口与复核指南 · 3.0.0
 
 支持能放入内存的观测主表和多张关联表，可用 SQL 选取数据、核对同源快照。命令均从包含 `SKILL.md` 的目录演示，解释器命令可换成本机 Python 路径。安装时把此目录内容一起放在 Skill 根路径，Harbor 自动安装至 `/skills/weekly-skill`。本地也可直接运行，不需要注册服务。
 
@@ -23,6 +23,35 @@ python3 -m pip install "openpyxl>=3.1"                # 只读 xlsx
 - 若任务要求检验或建模，先检查设计依据再填 `analysis`。脚本不会因发现多个组就擅自做独立样本检验。自动图型只给初稿，需核对题定坐标、分类顺序和误差含义。`decimals` 取 0 到 12，控制自动主要发现中的测量均值与报告描述统计表的小数位。机器可读统计值不预先舍入。
 - `requirements.json` 按原文行号与语句建立 D 编号，标出文件、精度、语言、模板、页序、单位、图形和统计等线索。特殊内容手工核实。`review.checks` 可写 `{"D3":"原表第 2 列为秒，见 mapping.csv 与图 1 横轴"}`。填写后该项由复核者负责，必须引用实际证据。`confirmed` 表示已按原文逐项核实。自动文件检查和部分图型、方法检查之外的自然语言约束依赖复核者，未达成项要写入 `unresolved`。每轮清单入审计，单独 finish 加 `--work work` 可同步工作区清单。
 - 工作目录已有 `plan.json` 或 `review.json` 时，初稿使用对应的 `.draft.json` 名称。每案使用独立的工作和输出目录。`extension --run 本轮目录` 创建 `extra/analysis.py` 模板，必须按实际设计实现 compute 后执行，再将计算结果用 `$json` 引入复核。模板本身不生成数值。
+
+### 自动初稿的结构化依据
+
+沿用原始 `case.json`。以下为可识别的可选元数据示例。原件未提供这些键时，核实字典后改工作区计划，不改原件。
+
+```json
+{
+  "primary_file":"runs.sqlite",
+  "primary_table":"runs",
+  "required_columns":["mass","time","arm"],
+  "column_map":{"reading":"mass"},
+  "fields":{
+    "mass":{"type":"number","unit":"mg","missing":["ND"]},
+    "arm":{"role":"group","aliases":["batch_name"]},
+    "time":{"type":"number","unit":"s"}
+  },
+  "design":{
+    "group":"arm","levels":["A","B"],"predictor":"time","response":"mass",
+    "family":"primary","sensitivity":true,"permutation":true,
+    "assumptions":"合成演示中每行来自独立样品，随机分组。各组近似正态，误差独立且同方差。"
+  }
+}
+```
+
+- 主表可以用 `source.path`、`source.table` 或 `source.sheet` 指定。`column_map` 将原表头映射到标准字段。字典还可按标准字段写 `source` 或 `aliases`，没有唯一映射、指定字段缺失或首选表不可读时保留例外。`inventory.json` 含声明的 SQLite 外键。文本明确要求关联时，默认按已声明的外键做多对一左连接，遇到歧义先核实。也支持 `relationships` 数组，每项如 `{"path":"batches.csv","on":{"code":"key"},"select":{"batch_name":"arm"},"how":"left"}`。运行阶段重新检查每个键的实际匹配数。多个对照来源或其他合并方式请明确写入计划。
+- 任务明确要求且有设计依据才起草推断。`assumptions` 的依据须覆盖每项方法，相关与回归可分填 `correlation_assumptions`、`regression_assumptions`。二分类另给 `outcome` 及 `categories`，第一个类别是事件，`levels` 的第二组是参照。配对宽表给 `before`、`after`、可选的唯一 `subject`。自动计划只选一个主要组间或配对检验，一次只选一种主要相关方法。涉及多指标、多组对比或多套前提时，核实后补入实际计划并为各比较指定族。
+- `checks` 可以用 `{"D1":{"status":"reviewed","evidence":"按字典核查了 mapping.csv 的原始单位及换算"}}`。`pending` 列表、待核状态或空泛说明会保留例外，即使 `confirmed` 已为 true。证据不能代替实际计算。修正后从 `pending` 移出相关条目，重新 `finish`。输入、分母或方法改变须先重跑 `run`。
+- `findings` 的数值从结果字段引用，如 `{{/statistics/tests/0/risk_ratio}}`，可直接写 S1、T1 这类定位号。手写数值、未解析指针或引用运行时间等无关元数据会阻止通过。`report_checks.json` 中的 `numeric_sources` 指向结果表，`finding_values` 为手工结论的回填值，`recalculated` 另按有效原始行复算一元斜率、R²、均值差、列联表及可用的二分类效应。复算包含特定指标，其余结果须按报告要求独立验证。`verify` 还对照归档审计重建报告文本。
+- 每图的 `chart_reasons.json` 列出编号与适用理由。按图下注释和图源检查有效行数、分母、单位以及置信区间的含义。报告显示值经过舍入，计算时始终用原始精度。
 
 ## 最小示例（自建合成数据，非正式案例）
 

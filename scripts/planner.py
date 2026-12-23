@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 import sources as src
+import planning
 
 DICTIONARY = re.compile(r"dictionary|codebook|dict(?:ionary)?\b|metadata|schema|字段|字典|说明|readme|\.names$", re.I)
 IDENT = re.compile(r"(^|[ _-])(id|uid|sample|sample_id|subject|record_id|index|no|identifier)($|[ _-])|编号|序号|样本号", re.I)
@@ -84,8 +85,8 @@ def candidates(root, files, task, case):
             re.search(r"(?:^|[_-])(main|primary|measurements|data|raw|observations|主表)(?:[_-]|$)",p.stem,re.I)))
         if "sqlite" in item:
             for table, meta in item["sqlite"].items():
-                if meta.get("type") == "table" and meta.get("count",0) > 0:
-                    result.append((priority + int(table in task), {"path":name,"table":table,"format":"sqlite"}))
+                if meta.get("type") == "table" and (meta.get("count",0) > 0 or table==case.get("primary_table")):
+                    result.append((priority + int(table in task) + 3*int(bool(meta.get("foreign_keys")) and bool(re.search(planning.JOIN,task,re.I))), {"path":name,"table":table,"format":"sqlite"}))
         elif p.suffix.lower() == ".xlsx":
             for sheet in item.get("sheets", []):
                 result.append((priority+2+int(sheet in task),{"path":name,"sheet":sheet}))
@@ -209,6 +210,8 @@ def draft(root, inventory):
     concerns = []
     specs = candidates(root,files,task,case)
     info = {"candidates":specs, "review":concerns,"unreadable":[]}
+    errors = info["exceptions"] = []
+    specs = planning.prioritize(case,specs,errors)
     plan = {"title":str(case.get("title") or case.get("case_id") or "科研数据分析"),
             "evidence":evidence, "fields":{},"clean":{},"analysis":{}, "charts":[]}
     digits=re.findall(r"(?:保留\s*([0-9])\s*位小数|小数点后\s*([0-9])\s*位|(\d) decimal places)",task,re.I)
@@ -223,6 +226,8 @@ def draft(root, inventory):
             plan["source"]=spec
             break
         except Exception as error:
+            if spec==specs[0]:
+                errors.append(f"首选表读取失败 {spec['path']} {type(error).__name__} {error}")
             info["unreadable"].append([spec["path"],f"{type(error).__name__}: {error}"])
     else:
         plan["source"] = specs[0] if specs else {}
@@ -230,12 +235,23 @@ def draft(root, inventory):
         return plan, info
     if len(specs)>1:
         concerns.append("存在多个表。核实主表、来源版本及关联关系，勿重复计入同一观测。")
+    active = planning.affirmative(task)
     fields = plan["fields"]
-    for j,h in enumerate(headers):
-        values = [r[j] for r in rows[:5000]]
-        rule=rule_for(h,values,rules.get(h,({},"")),docs,task,concerns)
-        name=h
-        if rule.get("source_unit") and rule.get("unit") and rule["unit"]!=rule["source_unit"]:
+    samples = {h:[r[j] for r in rows[:5000]] for j,h in enumerate(headers)}
+    for join,extra in planning.lookup(root,files,case,active,spec,headers,errors):
+        plan.setdefault("joins",[]).append(join)
+        samples.update(extra)
+    for h,values in samples.items():
+        name = planning.column(h,rules,case,errors)
+        if name in fields or (name!=h and name in samples):
+            errors.append(f"列映射冲突 {h} → {name}")
+            name=h
+        rule=rule_for(name,values,rules.get(name,({},"")),docs,task,concerns)
+        if name!=h:
+            rule["source"]=h
+            if h in case.get("column_map",{}):
+                rule["evidence"]="case.json#column_map / "+rule["evidence"]
+        if name==h and rule.get("source_unit") and rule.get("unit") and rule["unit"]!=rule["source_unit"]:
             suffix="_"+rule["source_unit"]
             if h.endswith(suffix):
                 candidate=h[:-len(suffix)]+"_"+rule["unit"]
@@ -244,15 +260,17 @@ def draft(root, inventory):
                     rule["source"]=h
                     rule.setdefault("label",h[:-len(suffix)])
         fields[name]=rule
+    planning.check_columns(case,rules,fields,samples,errors)
     key = [k for k,f in fields.items() if f.get("role") in ("id","key","identifier","primary_key")]
     if key:
         plan["clean"]["key"] = key
     if re.search(r"(?:完全相同|整行重复|完全重复).{0,40}(?:只保留首|保留第一|去除|删除|去重)|(?:drop|remove) exact duplicates",task,re.I) and not re.search(r"不(?:得|要)?去重|保留全部|do not (?:drop|remove)",task,re.I):
         plan["clean"]["duplicates"]="drop_exact"
+    task = active
     numeric_fields = [h for h,f in fields.items() if f["type"]=="number" and f.get("role") not in ("group","label","class","category","id","key")]
     groups = [k for k,f in fields.items() if f.get("role") in ("group","label","class","category")]
     if not groups and re.search(r"分组|组间|group.by",task,re.I):
-        groups = [h for i,h in enumerate(fields) if 1<len({r[i] for r in rows[:2000]})<=12 and h not in key and fields[h]["type"]=="text"]
+        groups = [h for h in fields if 1<len(set(samples[fields[h].get("source",h)][:2000]))<=12 and h not in key and fields[h]["type"]=="text"]
     mentions = [h for h in numeric_fields if any(re.search(r"(?<![A-Za-z0-9_])"+re.escape(name)+r"(?![A-Za-z0-9_])",task,re.I)
                  for name in {h,fields[h].get("source",h)})]
     measure = mentions or numeric_fields
@@ -264,13 +282,17 @@ def draft(root, inventory):
     if len(measure)>=2 and re.search(r"相关|pearson|spearman|correlat",task,re.I):
         a["correlations"] = "all" if len(measure)<=16 and measure==numeric_fields else [measure[:2]]
         a["method"]="spearman" if re.search(r"spearman|秩相关",task,re.I) else "pearson"
-    if re.search(r"回归|regression|anova|kruskal|t[ -]?检验|fisher|mann.whitney|卡方|组间检验",task,re.I):
-        concerns.append("须核对推断或回归的目标、设计、比较族与前提，初稿未自动作推断。")
+    planning.extend(plan,case,task,measure,group,concerns,errors)
+    extra_kinds = planning.requested(task)
     if measure:
         g={"group":group} if group else {}
         y=measure[-1]
         for kind, pattern in (("scatter","散点|scatter"),("box","箱线|箱型|箱须|box.?plot"),("hist","直方|histogram"),
                               ("line","折线|line chart"),("mean","均值图|误差线|mean plot|画.{0,14}均值")):
+            if ((kind=="scatter" and "scatter_fit" in extra_kinds) or
+                    (kind=="mean" and "grouped_bar" in extra_kinds) or
+                    (kind=="line" and "paired_slope" in extra_kinds)):
+                continue
             if not re.search(pattern,task,re.I):
                 continue
             if kind in ("scatter","line") and len(measure)>=2:
@@ -281,27 +303,31 @@ def draft(root, inventory):
                 plan["charts"].append(dict(type=kind,x=y))
         if not plan["charts"] and re.search(r"画|图表|绘图|可视化|plot|visuali[zs]|chart",task,re.I):
             plan["charts"].append(dict(type="box", y=y, **g) if group else dict(type="hist",x=y))
-    if group and re.search(r"柱状|条形|bar chart",task,re.I):
-        if re.search(r"均值柱|均值条|mean bar",task,re.I):
-            concerns.append("指定均值柱图，须额外绘制并核查数值。内置 bar 仅用于频数。")
-        else:
-            plan["charts"].append({"type":"bar","group":group})
-    for other in specs:
+    if group and "grouped_bar" not in extra_kinds and re.search(r"柱状|条形|bar chart",task,re.I):
+        plan["charts"].append({"type":"bar","group":group})
+    for other in info["candidates"]:
         if "table" not in other or other==spec:
             continue
         try:
             cols = next(r["sqlite"][other["table"]]["columns"] for r in files if r["path"]==other["path"])
         except (KeyError,StopIteration):
             continue
-        if set(headers).issubset({c["name"] for c in cols}):
+        if any(other==j["source"] for j in plan.get("joins",[])):
+            continue
+        names = [planning.column(c["name"],rules,case,[]) for c in cols]
+        mapping = {h:cols[names.index(k)]["name"] for h,k in zip(headers,fields) if names.count(k)==1}
+        if len(mapping)==len(headers):
             # Compare raw values, with numeric canonicalization only for all-numeric columns.
             nums = [h for j,h in enumerate(headers) if list(fields)[j] in numeric_fields and all(numeric(r[j]) for r in rows)]
             plan["crosscheck"]={"source":other,"numeric":nums}
+            if any(h!=v for h,v in mapping.items()):
+                plan["crosscheck"]["map"]=mapping
             plan["queries"]=[{"path":other["path"],"purpose":"数据库原始行数",
                               "sql":"SELECT COUNT(*) AS n FROM "+src.ident(other["table"])}]
             break
-    if not numeric_fields:
+    if not numeric_fields and not a.get("tests"):
         concerns.append("尚未识别连续测量列，请检查字段类型。")
+    task=read_task(root)
     info.update(header=headers, records=len(rows), dictionary_fields=list(rules),
                 report_focus=[t["id"] for t in requirements(task) if "delivery" in t["tags"] or "stats" in t["tags"]])
     return plan,info
@@ -339,7 +365,7 @@ def inspect(root, work, inventory):
     checklist = requirements(task)
     src.write_json(work/"requirements.json",checklist)
     src.write_json(work/"suggestions.json",notes)
-    for name,doc in (("plan",plan),("review",{"confirmed":False,"findings":[],"values":{},"checks":{},"unresolved":[]})):
+    for name,doc in (("plan",plan),("review",{"confirmed":False,"findings":[],"values":{},"checks":{},"unresolved":[],"pending":[]})):
         dest = work/(name+".json")
         if dest.exists():
             dest = work/(name+".draft.json")

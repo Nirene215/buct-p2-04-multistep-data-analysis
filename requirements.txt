@@ -1,4 +1,4 @@
-# Trace Science 2.0.0 | Python >= 3.9 with sqlite3
+# Trace Science 3.0.0 | Python >= 3.9 with sqlite3
 # Core CSV/JSON, SQL, descriptive analysis and reports use the standard library.
 # NumPy + Matplotlib provide complete plots and multiple linear regression.
 numpy>=1.23
